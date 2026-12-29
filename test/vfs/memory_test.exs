@@ -159,7 +159,7 @@ defmodule VFS.MemoryTest do
     test "wipes everything to a fresh empty backend" do
       {:ok, fs} = VFS.write_file(VFS.Memory.new(), "/a/b", "x")
       {:ok, fs} = VFS.rm(fs, "/", recursive: true)
-      assert fs == %VFS.Memory{}
+      assert fs == VFS.Memory.new()
     end
 
     test "rm on root without :recursive returns :eisdir error" do

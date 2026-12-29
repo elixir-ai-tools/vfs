@@ -10,6 +10,11 @@ A new library that replaces `feat/mountable-virtual-filesystem-core` in `just_ba
 >
 > **Amended 2026-06-10** (pre-0.1.0 release): code sketches below were written before implementation and have been updated to match the shipped surface — the 10-callback protocol, `%VFS.Error{}` struct returns (the draft used bare atoms), the trimmed capability set, and no `grep`/`glob`/`cp`/`mv` helpers in the library (consumer-side compositions). The decision table and rationale are original. Where this document and the code disagree, that is a bug — see CLAUDE.md.
 >
+> **Amended 2026-12-29** (0.1.1, issue #4): additions to the `VFS` helper layer, none to the protocol's ten callbacks.
+> (3) `VFS.capabilities_at/2`: the capabilities of the mount that owns a path (a synthetic directory has only `:read`, a path no mount owns has none), and `VFS.has_capabilities_at?/3`, the predicate over it that a caller writes at a gate.
+>
+> **Amended 2026-12-29** (issue #5): `VFS.contents/2` and `VFS.diff/3` are added as helpers in the `VFS` module — read every regular file into a `%{path => binary}` map, and say what changed between two filesystem values. They are compositions of `walk/3`, `stat` sizes and `stream_read/3`, exactly the "caller composes from two walks + comparison" this document describes, lifted into the library because a second consumer needed the same code. The protocol is unchanged at 10 callbacks: no new callback, error kind or capability. Both thread state back (`{:ok, contents, impl}`, `{:ok, diff, {before, later}}`), take `:max_entries` / `:max_files` / `:max_bytes` bounds (`:max_entries` counts every entry the walk visits and is the one that bounds traversal), and fail whole on any error. They cover what `walk/3` can list: a directory whose `readdir/2` fails is skipped by the default walker and is absent from the result. A backend-native diff remains deferred (see "When to add a new primitive").
+>
 > | Decision | Choice |
 > |---|---|
 > | Protocol name | `VFS.Mountable` (renamed from `VFS.Filesystem` per Dave — "filesystem" is overloaded) |
@@ -454,7 +459,7 @@ The bar for adding a new protocol op: **it can't be expressed efficiently in ter
 |---|---|---|
 | `glob` (declarative path filter) | Consumer-side, not protocol op | Composes from `walk + path match`. Could become a `:glob` *option* on `walk` in v0.2 if backends with metadata indexes (sqlite-backed, S3) want pushdown. |
 | `hash(path)` (content-addressed) | Not in v1 | Git has it natively; nobody else does yet. Future `VFS.ContentAddressed` optional protocol when a second backend gains native hashes. |
-| `diff(fs1, fs2)` | Not in v1 | Cross-FS, expensive in general. Caller composes from two walks + comparison. Future `VFS.Diffable` if it recurs. |
+| `diff(fs1, fs2)` | Helper, not protocol op (amended 2026-12-29) | Cross-FS, expensive in general. `VFS.diff/3` composes it from two walks + size/content comparison, with `:max_entries` / `:max_files` / `:max_bytes` bounds. Future `VFS.Diffable` if a backend needs native pushdown (git tree diff, checksums). |
 | `find(predicate)` (stat-based) | Not in v1 | Caller `Stream.filter`s walk output. Pushdown only matters for backends with metadata indexes; deferred until that comes up. |
 
 The principle: **start with the smallest sufficient set of primitives. Add ops only when the composed version is provably wrong (incorrect, leaks, blows memory) for some real backend.**

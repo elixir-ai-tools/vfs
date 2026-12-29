@@ -100,7 +100,8 @@ Things that are explicitly **not** protocol ops:
 - `lstat`, `readlink`, `symlink`, `link` — no v1 backend uses these. Add when there's a real consumer.
 - `chmod` — no real consumer yet. Memory tracks modes internally if needed; lift to a separate `VFS.Permissioned` protocol if a future backend cares.
 - `append_file` — composable from `read_file + write_file` at the consumer.
-- `hash`, `diff` — deferred to optional secondary protocols if patterns recur.
+- `hash` — deferred to an optional secondary protocol if patterns recur.
+- `contents`, `diff` — **not protocol ops, but shipped as `VFS` helpers** (`VFS.contents/2`, `VFS.diff/3`): compositions of `walk/3` + `stat` sizes + `stream_read/3`, bounded by `:max_entries` / `:max_files` / `:max_bytes`. Only `:max_entries` bounds the traversal itself (it counts directories too); `:max_files` and `:max_bytes` count what is read. Both cover only what `walk/3` can list — a directory whose `readdir` fails is silently absent (pinned as a known limitation in `contracts_test.exs`). A backend-native diff (git tree diff, checksum pushdown) is still deferred to an optional secondary protocol if a real backend needs it.
 - `%VFS.Match{}` or any op-specific result struct — plain tuples in consumer code; named types are a consumer-side concern.
 
 Backend-specific perf optimizations (e.g. an exgit pack-internal scanner) live in the backend module, **not** the core protocol. The protocol provides correctness and portability; the backend module provides peak perf when a caller can commit to a specific backend. This is the "escape hatch" pattern; it is not a leak.
@@ -108,6 +109,8 @@ Backend-specific perf optimizations (e.g. an exgit pack-internal scanner) live i
 ## Capabilities
 
 `capabilities/1` returns `MapSet.t(atom)`. Documented atoms: `:read`, `:write`, `:mkdir` (write does not imply mkdir — flat-keyed backends like S3 support `:write` without it), `:native_walk`, `:native_stream_read`, `:lazy`. Don't introduce new ones without a concrete consumer that needs to branch on them.
+
+`capabilities/1` of a mount table is the intersection across its mounts. To ask about one path — "does the mount that owns this accept writes?" — use `VFS.has_capabilities_at?(fs, path, :write)` (one capability or a list; all must be present), or `VFS.capabilities_at/2` to inspect the whole set. Both route like every other op (normalized path, longest mount, nested mount tables followed) and raise `ArgumentError` on a non-absolute path. A synthetic directory above a mountpoint has exactly `:read`; a path no mount owns has none. Neither is telemetry-instrumented.
 
 ## Observability — `:telemetry` events, OTel-ready
 
@@ -124,9 +127,13 @@ VFS is a hot-path dep in agent loops. Observability is non-optional. Every publi
 | `[:vfs, :rm, _]` | `%{path, impl, opts}` | `%{duration}` |
 | `[:vfs, :walk, _]` | `%{root, impl, opts}` | `%{duration, entries}` (terminal — emitted on enumeration end) |
 | `[:vfs, :materialize, _]` | `%{impl}` | `%{duration}` |
+| `[:vfs, :contents, _]` | `%{impl, opts}` | `%{duration, files, bytes}` (counts are 0 on error) |
+| `[:vfs, :diff, _]` | `%{impl, before_impl, opts}` (`impl` is the `later` side) | `%{duration, added, changed, removed, bytes}` (`bytes` = bytes read; counts are 0 on error) |
 | `[:vfs, :cache, :hit]` / `[:vfs, :cache, :miss]` | `%{path, impl}` | `%{}` |
 
 On error the `:stop` event metadata also includes `%{error: %VFS.Error{...}}`.
+
+`contents` and `diff` are compositions of `walk` + `stream_read` but emit **only their own span** — one event pair per call, not one per file. They call the protocol directly rather than the instrumented helpers.
 
 Rules:
 
