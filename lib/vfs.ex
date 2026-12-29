@@ -12,8 +12,9 @@ defmodule VFS do
   `write_file/4`, `mkdir/3`, `rm/3`, `walk/3`, `materialize/2` — are
   wrapped in `:telemetry.span/3` so consumers can attach OpenTelemetry,
   log, or metric handlers. The cheap lookups (`exists?/2`, `stat/2`,
-  `readdir/2`, `capabilities/1`) are not instrumented. The "Telemetry
-  events" section below is the full, exact contract.
+  `readdir/2`, `capabilities/1`, `capabilities_at/2`) are not
+  instrumented. The "Telemetry events" section below is the full, exact
+  contract.
 
   ## Quick tour
 
@@ -326,6 +327,36 @@ defmodule VFS do
   """
   @spec capabilities(Mountable.t()) :: MapSet.t(Mountable.capability())
   def capabilities(impl), do: Mountable.capabilities(impl)
+
+  @doc """
+  Return the capability set of the backend that owns `path`.
+
+  For a mount table this is the mount `path` routes to (followed through
+  nested mount tables), where `capabilities/1` gives only what every mount
+  shares. A path no mount owns has no capabilities. For any other impl it
+  is `capabilities/1`.
+
+  Use it to decide before starting: `:write in VFS.capabilities_at(fs, path)`
+  says whether the mount accepts writes there. It does not say the write
+  will succeed (the path may be a directory).
+
+  ## Examples
+
+      iex> fs = VFS.new() |> VFS.mount("/tmp", VFS.Memory.new())
+      iex> :write in VFS.capabilities_at(fs, "/tmp/scratch")
+      true
+      iex> :write in VFS.capabilities_at(fs, "/elsewhere")
+      false
+  """
+  @spec capabilities_at(Mountable.t(), String.t()) :: MapSet.t(Mountable.capability())
+  def capabilities_at(%__MODULE__{} = vfs, path) do
+    case __resolve__(vfs, VPath.normalize(path)) do
+      {:ok, _mp, sub, backend} -> capabilities_at(backend, sub)
+      :no_mount -> MapSet.new()
+    end
+  end
+
+  def capabilities_at(impl, _path), do: Mountable.capabilities(impl)
 
   @doc """
   Lazily walk the tree under `root`. Emits `{path, %VFS.Stat{}}` tuples.

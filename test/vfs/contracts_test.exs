@@ -435,6 +435,60 @@ defmodule VFS.ContractsTest do
   end
 
   # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: capabilities_at/2 answers for the mount that owns the path
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # `capabilities/1` of a mount table is what every mount shares, which
+  # cannot say whether one path is writable. `capabilities_at/2` is the
+  # per-path answer a caller uses to refuse a write before starting it.
+  # See issue #4.
+  describe "capabilities_at/2 — the owning mount's capabilities" do
+    test "a mount table answers per mount, a bare backend for itself" do
+      fs = mixed_mounts()
+
+      assert VFS.capabilities_at(fs, "/any/file") == VFS.capabilities(VFS.Memory.new())
+      assert VFS.capabilities_at(fs, "/svc/f") == VFS.capabilities(VFS.Test.AppService.new())
+
+      assert VFS.capabilities_at(fs, "/ro/../ro/a") ==
+               VFS.capabilities(VFS.Test.GitFake.commit(%{}))
+
+      assert VFS.capabilities_at(VFS.Memory.new(), "/x") == VFS.capabilities(VFS.Memory.new())
+    end
+
+    test "a path no mount owns has no capabilities" do
+      fs = VFS.new() |> VFS.mount("/repo", VFS.Memory.new())
+      assert VFS.capabilities_at(fs, "/elsewhere") == MapSet.new()
+      assert VFS.capabilities_at(VFS.new(), "/") == MapSet.new()
+    end
+
+    test "a nested mount table is followed to the backend that owns the path" do
+      inner =
+        VFS.new()
+        |> VFS.mount("/ro", VFS.Test.GitFake.commit(%{}))
+        |> VFS.mount("/", VFS.Memory.new())
+
+      fs = VFS.new() |> VFS.mount("/n", inner)
+
+      assert :write in VFS.capabilities_at(fs, "/n/file")
+      refute :write in VFS.capabilities_at(fs, "/n/ro/file")
+      # What the nested table as a whole shares is narrower than either.
+      refute :write in VFS.capabilities(fs)
+    end
+
+    property ":write at a path is exactly whether a write there is accepted" do
+      check all path <- member_of(["/f", "/d/f", "/svc/f", "/ro/f", "/ro/d/f"]),
+                max_runs: 25 do
+        fs = mixed_mounts()
+
+        case VFS.write_file(fs, path, "x") do
+          {:ok, _fs} -> assert :write in VFS.capabilities_at(fs, path)
+          {:error, %VFS.Error{kind: :erofs}} -> refute :write in VFS.capabilities_at(fs, path)
+        end
+      end
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
   # CONTRACT: readdir listings never contain duplicate names
   # ─────────────────────────────────────────────────────────────────────
   #
@@ -835,6 +889,14 @@ defmodule VFS.ContractsTest do
           do: b
 
     paths -- bad
+  end
+
+  # Two writable backends of different kinds and a read-only one.
+  defp mixed_mounts do
+    VFS.new()
+    |> VFS.mount("/", VFS.Memory.new())
+    |> VFS.mount("/svc", VFS.Test.AppService.new())
+    |> VFS.mount("/ro", VFS.Test.GitFake.commit(%{"/a" => "ro"}))
   end
 
   defp build_mount_table(spec) do

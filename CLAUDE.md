@@ -109,6 +109,8 @@ Backend-specific perf optimizations (e.g. an exgit pack-internal scanner) live i
 
 `capabilities/1` returns `MapSet.t(atom)`. Documented atoms: `:read`, `:write`, `:mkdir` (write does not imply mkdir — flat-keyed backends like S3 support `:write` without it), `:native_walk`, `:native_stream_read`, `:lazy`. Don't introduce new ones without a concrete consumer that needs to branch on them.
 
+`capabilities/1` of a mount table is the intersection across its mounts. To ask about one path — "does the mount that owns this accept writes?" — use `VFS.capabilities_at/2`.
+
 ## Observability — `:telemetry` events, OTel-ready
 
 VFS is a hot-path dep in agent loops. Observability is non-optional. Every public op in the `VFS` module is wrapped in `:telemetry.span/3` so consumers can attach OpenTelemetry handlers, log handlers, metric handlers without us caring how.

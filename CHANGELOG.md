@@ -10,6 +10,17 @@ will always be flagged here.
 
 ## [Unreleased]
 
+Additions requested by the `lua` package (issue #4). Nothing here changes an
+existing `VFS.Mountable` callback; a backend written against 0.1.0 keeps
+working unchanged.
+
+### Added
+
+  - **`VFS.capabilities_at/2`**: the capabilities of the mount that owns a
+    path, where `capabilities/1` of a mount table gives only what all its
+    mounts share. `:write in VFS.capabilities_at(fs, path)` answers "can
+    this path be written?".
+
 ## [0.1.0] - 2026-06-12
 
 First public release.
