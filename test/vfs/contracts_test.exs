@@ -768,6 +768,32 @@ defmodule VFS.ContractsTest do
       assert {:error, %VFS.Error{kind: :erofs}} = VFS.rename(fs, "/ro/a", "/ro/b")
       assert {:ok, "ro", _} = VFS.read_file(fs, "/ro/a")
     end
+
+    # Documented on `rename/3`: a directory target is `:eisdir` except
+    # within a read-only mount, whose write refusal is reported first.
+    test "a directory target inside a read-only mount: :erofs from within, :eisdir from outside" do
+      ro = VFS.Test.GitFake.commit(%{"/a" => "ro", "/dir/f" => "x"})
+      fs = VFS.new() |> VFS.mount("/", VFS.Memory.new(%{"/a" => "rw"})) |> VFS.mount("/ro", ro)
+
+      assert {:error, %VFS.Error{kind: :erofs}} = VFS.rename(fs, "/ro/a", "/ro/dir")
+      assert {:error, %VFS.Error{kind: :erofs}} = VFS.rename(ro, "/a", "/dir")
+      assert {:error, %VFS.Error{kind: :eisdir}} = VFS.rename(fs, "/a", "/ro/dir")
+    end
+
+    # Documented on `rename/3`: "onto itself" compares normalized path
+    # strings and nothing else. A backend for which two different strings
+    # are one file gets a write and then a remove of that one file.
+    test "known limitation: between two spellings of one file on a case-insensitive store, the file is removed" do
+      fs = VFS.Test.CaseFold.new(%{"/log" => "body"})
+      assert {:ok, "body", fs} = VFS.read_file(fs, "/LOG")
+
+      assert {:ok, same} = VFS.rename(fs, "/log", "/x/../log")
+      assert {:ok, "body", _} = VFS.read_file(same, "/log")
+
+      assert {:ok, gone} = VFS.rename(fs, "/Log", "/log")
+      assert {false, _} = VFS.exists?(gone, "/log")
+      assert {false, _} = VFS.exists?(gone, "/Log")
+    end
   end
 
   # ─────────────────────────────────────────────────────────────────────

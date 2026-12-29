@@ -419,16 +419,27 @@ defmodule VFS do
       copy and remove yourself if a move that is not atomic is acceptable.
       A target that no mount owns is `:exdev` too. The error's `:mount` is
       the outermost mountpoint that owns `to`, or `nil` when none does.
-    * Renaming a file onto itself leaves it in place.
-    * Directories are not moved: a directory at `from` or at `to` is
-      `:eisdir`. That includes a mountpoint and, in a mount table, a path
+    * Renaming a file onto itself leaves it in place. "Itself" means
+      that `from` and `to` normalize to the same path string; nothing
+      else is compared. On a backend that treats two different paths as
+      the same file (a case-insensitive store, where `/Log` and `/log`
+      are one file), a rename between them writes `to` and then removes
+      `from`, which **removes the file**. Compare such paths yourself
+      before renaming on such a backend.
+    * Directories are not moved: a directory at `from` is `:eisdir`, and
+      so is a directory at `to`, with one exception given below (a
+      rename within a read-only mount). That includes a mountpoint and, in a mount table, a path
       with a mount below it (see "Synthetic directories" in the
       moduledoc): with a mount at `/x/y`, `/x` is a directory to
       `rename/3` whether or not a root mount exists, and a backend file
       shadowed at `/x` can be renamed only after `umount/2`.
     * `:eisdir` wins over `:exdev`. A rename that is across mounts *and*
-      has a directory at either end is `:eisdir`, so the answer for a
-      directory does not depend on how the mounts are laid out.
+      has a directory at either end is `:eisdir`, not `:exdev`.
+    * A directory at `to` is not `:eisdir` in every layout. Within one
+      mount it is that backend's `write_file/4` that answers, and a
+      read-only mount refuses the write before it looks at the target:
+      a rename within a read-only mount onto a directory there is
+      `:erofs`. From any other mount the same target is `:eisdir`.
     * The source is looked at first: a missing `from` is `:enoent` and a
       directory at `from` is `:eisdir`, whatever `to` is.
     * A *child* of a synthetic directory is an ordinary path, owned by

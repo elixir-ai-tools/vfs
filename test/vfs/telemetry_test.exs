@@ -20,7 +20,6 @@ defmodule VFS.TelemetryTest do
          [:vfs, :materialize],
          [:vfs, :mkdir],
          [:vfs, :rm],
-         [:vfs, :rm],
          [:vfs, :rename],
          [:vfs, :contents],
          [:vfs, :diff],
@@ -152,6 +151,9 @@ defmodule VFS.TelemetryTest do
                      %{from: "/a", to: "/b", impl: VFS}}
 
     assert_received {:telemetry, [:vfs, :rename, :stop], %{duration: _}, %{from: "/a", to: "/b"}}
+    # The source is read through the protocol, not the instrumented helpers.
+    refute_received {:telemetry, [:vfs, :read_file, _], _, _}
+    refute_received {:telemetry, [:vfs, :stream_read, _], _, _}
     refute_received {:telemetry, [:vfs, :write_file, _], _, _}
     refute_received {:telemetry, [:vfs, :rm, _], _, _}
   end
