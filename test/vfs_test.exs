@@ -96,6 +96,19 @@ defmodule VFSTest do
       assert error.message =~ "got: a plain map of size 1 with keys a tuple of size 2. To mount"
     end
 
+    test "a map used as a key of the mounted map is not expanded" do
+      # Only the top-level map is a candidate seed whose keys are paths.
+      # A map nested as a key is data, and expanding it would fan out.
+      nested = %{%{"inner-key" => 1, %{"deeper-key" => 1} => 2} => "x", :atom_key => "y"}
+      error = assert_raise ArgumentError, fn -> VFS.mount(VFS.new(), "/data", nested) end
+
+      assert error.message =~
+               "got: a plain map of size 2 with keys :atom_key, a plain map of size 2. To mount"
+
+      refute error.message =~ "inner-key"
+      refute error.message =~ "deeper-key"
+    end
+
     test "a list, a binary, an atom and nil say a filesystem is expected and describe the value" do
       for {value, shown} <- [
             {[{"/a.txt", "x"}],

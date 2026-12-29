@@ -1304,12 +1304,28 @@ defmodule VFS.ContractsTest do
       end
     end
 
+    # The keys of the map given to `mount/3` itself ARE printed: it is a
+    # candidate seed, so they are paths. Nothing below that level is.
     property "VFS.mount/3 messages never contain a value from a map or list of files" do
       check all secret <- secret(),
                 path <- member_of(["/.env", ".env", ""]),
                 bad <-
-                  member_of([%{path => secret}, [{path, secret}], {path, secret}, secret, [secret]]),
-                max_runs: 200 do
+                  one_of([
+                    member_of([
+                      %{path => secret},
+                      %{path => String.to_atom(secret)},
+                      [{path, secret}],
+                      {path, secret},
+                      secret,
+                      [secret]
+                    ]),
+                    map(secret_container(secret), &%{path => &1}),
+                    map(secret_container(secret), &%{&1 => "x"}),
+                    map(secret_container(secret), &[{path, &1}]),
+                    map(secret_container(secret), &[&1]),
+                    map(secret_container(secret), &{:ok, &1})
+                  ]),
+                max_runs: 300 do
         error = assert_raise ArgumentError, fn -> VFS.mount(VFS.new(), "/data", bad) end
         refute error.message =~ "sk-live-"
       end
@@ -2235,26 +2251,60 @@ defmodule VFS.ContractsTest do
 
   # Every way a secret-bearing value can sit in an argument that
   # `VFS.Memory.new/1` rejects: wrong container, wrong value type,
-  # relative path, file/directory conflict, root as a file.
+  # relative path, file/directory conflict, root as a file — and, for a
+  # seed value or a non-path seed key, the secret buried at any depth
+  # (a decoded JSON object passed as file contents is the realistic one).
   defp bad_seed(path, secret) do
-    member_of([
-      [{path, secret}],
-      [{path, secret} | secret],
-      [secret],
-      [{String.to_atom(secret), secret}],
-      {path, secret},
-      secret,
-      MapSet.new([{path, secret}]),
-      %{path => [secret]},
-      %{path => {:ok, secret}},
-      %{path => %{"nested" => secret}},
-      %{path => String.to_charlist(secret)},
-      %{:env => secret},
-      %{".env" => secret},
-      %{"" => secret},
-      %{"/" => secret},
-      %{"/a" => secret, "/a/b" => secret}
+    one_of([
+      member_of([
+        [{path, secret}],
+        [{path, secret} | secret],
+        [secret],
+        [{String.to_atom(secret), secret}],
+        {path, secret},
+        secret,
+        MapSet.new([{path, secret}]),
+        %{path => String.to_charlist(secret)},
+        %{path => String.to_atom(secret)},
+        %{:env => secret},
+        %{".env" => secret},
+        %{"" => secret},
+        %{"/" => secret},
+        %{"/a" => secret, "/a/b" => secret}
+      ]),
+      map(secret_container(secret), &%{path => &1}),
+      map(secret_container(secret), &%{&1 => "x"}),
+      map(secret_container(secret), &%{&1 => secret}),
+      map(secret_container(secret), &[{path, &1}])
     ])
+  end
+
+  # A non-binary, non-atom term holding the secret as a map KEY, an atom
+  # (as key or value), or a binary, wrapped in 0..3 more containers.
+  defp secret_container(secret) do
+    atom = String.to_atom(secret)
+
+    leaf =
+      member_of([
+        %{secret => 1},
+        %{atom => 1},
+        %{1 => secret},
+        %{1 => atom},
+        %{%{secret => 1} => 2},
+        [secret],
+        [atom],
+        {secret, atom}
+      ])
+
+    bind(integer(0..3), &wrapped(leaf, &1))
+  end
+
+  defp wrapped(gen, 0), do: gen
+
+  defp wrapped(gen, depth) do
+    gen
+    |> bind(&member_of([%{"k" => &1}, %{&1 => "v"}, %{&1 => &1}, [&1], {:ok, &1}]))
+    |> wrapped(depth - 1)
   end
 
   # Arguments whose naive `inspect/1` is enormous, in every position a

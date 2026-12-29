@@ -31,18 +31,30 @@ defmodule VFS.MemoryTest do
                  "Convert a list of {path, contents} pairs with Map.new/1."
     end
 
-    test "other lists get the same hint without the pairs remark" do
+    test "other non-empty proper lists get the same hint without the pairs remark" do
       for {list, shown} <- [
             {[a: "x"], "a list of length 1"},
-            {[], "an empty list"},
-            {[{"/a", "x"}, :b, 3], "a list of length 3"},
-            {[{"/a", "x"} | :tail], "an improper list"}
+            {[{"/a", "x"}, :b, 3], "a list of length 3"}
           ] do
         error = assert_raise ArgumentError, fn -> VFS.Memory.new(list) end
 
         assert error.message ==
                  @expects <> shown <> ". Convert a list of {path, contents} pairs with Map.new/1."
       end
+    end
+
+    test "an empty list and an improper list get no Map.new/1 hint" do
+      # Map.new/1 on an improper list raises, and the hint's "list of
+      # pairs" does not describe an empty one.
+      for {list, shown} <- [{[], "an empty list"}, {[{"/a", "x"} | :tail], "an improper list"}] do
+        error = assert_raise ArgumentError, fn -> VFS.Memory.new(list) end
+        assert error.message == @expects <> shown
+      end
+    end
+
+    test "an existing backend passed as the seed is refused" do
+      error = assert_raise ArgumentError, fn -> VFS.Memory.new(VFS.Memory.new()) end
+      assert error.message == @expects <> "a %VFS.Memory{} struct"
     end
 
     test "every other kind of term is described by shape, never by content" do
@@ -99,8 +111,86 @@ defmodule VFS.MemoryTest do
                "VFS.Memory.new/1 seed value for \"/.env\" must be a binary, " <>
                  "got: a list of length 1"
 
-      error = assert_raise ArgumentError, fn -> VFS.Memory.new(%{"/a" => %{"b" => "c"}}) end
-      assert error.message =~ ~s|must be a binary, got: a plain map of size 1 with keys "b"|
+      for {value, shown} <- [
+            {%{"b" => "c"}, "a plain map of size 1"},
+            {%{}, "an empty plain map"},
+            {:some_atom, "an atom"},
+            {nil, "nil"},
+            {true, "true"},
+            {{:ok, "x"}, "a tuple of size 2"},
+            {%URI{}, "a %URI{} struct"}
+          ] do
+        error = assert_raise ArgumentError, fn -> VFS.Memory.new(%{"/a" => value}) end
+
+        assert error.message ==
+                 "VFS.Memory.new/1 seed value for \"/a\" must be a binary, got: " <> shown
+      end
+    end
+
+    test "a map as a seed value or seed key never has its keys printed" do
+      # A decoded JSON object passed as file contents: its keys are data.
+      secret = %{"sk-live-SECRETSECRET" => 1}
+
+      error = assert_raise ArgumentError, fn -> VFS.Memory.new(%{"/a" => secret}) end
+
+      assert error.message ==
+               "VFS.Memory.new/1 seed value for \"/a\" must be a binary, " <>
+                 "got: a plain map of size 1"
+
+      error = assert_raise ArgumentError, fn -> VFS.Memory.new(%{secret => "x"}) end
+
+      assert error.message ==
+               "VFS.Memory.new/1 seed keys must be path binaries, got: a plain map of size 1"
+    end
+
+    test "an atom as a seed value is not printed; as a seed key it is" do
+      error = assert_raise ArgumentError, fn -> VFS.Memory.new(%{"/a" => :"sk-live-x"}) end
+      assert error.message =~ "must be a binary, got: an atom"
+      refute error.message =~ "sk-live"
+
+      error = assert_raise ArgumentError, fn -> VFS.Memory.new(%{:notes => "x"}) end
+      assert error.message =~ "got: :notes"
+    end
+
+    test "a conflict between long paths stays bounded and tells the two paths apart" do
+      parent = "/" <> String.duplicate("p", 50_000)
+      child = parent <> "/" <> String.duplicate("d", 50_000) <> "/leaf.txt"
+
+      error =
+        assert_raise ArgumentError, fn -> VFS.Memory.new(%{parent => "f", child => "c"}) end
+
+      assert byte_size(error.message) < 1_000
+
+      shown_parent = ~s|"/| <> String.duplicate("p", 99) <> ~s|" <> ...|
+
+      assert error.message ==
+               "VFS.Memory.new/1 seed has conflicting paths: #{shown_parent} " <>
+                 "(#{byte_size(parent)} bytes) is a file but a path of #{byte_size(child)} bytes " <>
+                 "under it, ending in \"leaf.txt\", places a child under it. " <>
+                 "A path cannot be both a file and a directory."
+    end
+
+    test "a conflict whose long child ends in a long segment is still bounded" do
+      parent = "/" <> String.duplicate("p", 50_000)
+      child = parent <> "/" <> String.duplicate("😀", 50_000)
+
+      error =
+        assert_raise ArgumentError, fn -> VFS.Memory.new(%{parent => "f", child => "c"}) end
+
+      assert byte_size(error.message) < 1_000
+      assert String.valid?(error.message)
+    end
+
+    test "a conflict where only the child is long shows both paths as usual" do
+      child = "/a/" <> String.duplicate("d", 50_000)
+      error = assert_raise ArgumentError, fn -> VFS.Memory.new(%{"/a" => "f", child => "c"}) end
+
+      assert error.message ==
+               "VFS.Memory.new/1 seed has conflicting paths: \"/a\" is a file but " <>
+                 ~s|"/a/| <>
+                 String.duplicate("d", 97) <>
+                 ~s|" <> ... places a child under it. | <>
+                 "A path cannot be both a file and a directory."
     end
 
     test "root as a file and conflicting paths use the same prefix" do
