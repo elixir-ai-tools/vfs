@@ -3209,6 +3209,30 @@ defmodule VFS.ContractsTest do
       end
     end
 
+    test "a child that is another mount's mountpoint is that mount's, mounts below it or not" do
+      # /x cannot be stat'ed or listed in the root backend, so the table
+      # goes by the synthetic children of /x. /x/y is one, and has a
+      # mount below it, but it is a mountpoint: the root backend's
+      # unreadable /x/y is shadowed and must not be asked about.
+      eio = fn path -> {:error, VFS.Error.new(:eio, path: path)} end
+      enoent = {:error, VFS.Error.new(:enoent, path: "/x")}
+
+      root =
+        VFS.Test.Scripted.new(VFS.Memory.new(%{"/x/y/hidden" => "h"}),
+          stat: %{"/x" => enoent},
+          readdir: %{"/x" => enoent, "/x/y" => eio.("/x/y")}
+        )
+
+      fs =
+        VFS.new()
+        |> VFS.mount("/", root)
+        |> VFS.mount("/x/y", VFS.Memory.new(%{"/k" => "1"}))
+        |> VFS.mount("/x/y/z", VFS.Memory.new(%{"/g" => "2"}))
+
+      assert {:ok, ["k", "z"], _} = VFS.readdir(fs, "/x/y")
+      assert {:ok, %{"/x/y/k" => "1", "/x/y/z/g" => "2"}, _} = VFS.contents(fs)
+    end
+
     test "the children found below a synthetic directory respect :max_depth and :include_dirs" do
       mem = VFS.Memory.new(%{"/x/f" => "1", "/x/d/deep" => "2", "/top" => "3"})
 
