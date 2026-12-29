@@ -6,8 +6,12 @@ defmodule VFS.Test.Scripted do
   #   * `:stat`    — `%{path => result}`. The result is returned as is,
   #     so it may be an error naming another path, an error of any
   #     kind, or a reason that is not a `%VFS.Error{}` at all.
+  #     `:regular` answers with a regular file's stat.
   #   * `:readdir` — the same for `readdir/2`, plus `{:names, names}`
   #     for a listing that succeeds with those names.
+  #
+  # Either script may instead be a function of the path that returns a
+  # result, or `nil` to leave the call to `:inner`.
   #   * `:spy`     — a pid that is sent `{:called, :stat | :readdir, path}`
   #     for every call, scripted or not.
   #
@@ -17,8 +21,8 @@ defmodule VFS.Test.Scripted do
 
   @type t :: %__MODULE__{
           inner: VFS.Mountable.t(),
-          stat: %{VFS.Path.t() => term},
-          readdir: %{VFS.Path.t() => term},
+          stat: %{VFS.Path.t() => term} | (VFS.Path.t() -> term),
+          readdir: %{VFS.Path.t() => term} | (VFS.Path.t() -> term),
           spy: pid | nil
         }
   @enforce_keys [:inner]
@@ -42,29 +46,32 @@ defimpl VFS.Mountable, for: VFS.Test.Scripted do
   def stat(%Scripted{inner: inner, stat: script} = s, path) do
     called(s, :stat, path)
 
-    case script do
-      %{^path => result} ->
-        result
+    case scripted(script, path) do
+      :regular ->
+        {:ok, %VFS.Stat{type: :regular, size: 0, mtime: DateTime.from_unix!(0)}, s}
 
-      _ ->
+      nil ->
         with {:ok, stat, inner} <- VFS.Mountable.stat(inner, path),
              do: {:ok, stat, %{s | inner: inner}}
+
+      result ->
+        result
     end
   end
 
   def readdir(%Scripted{inner: inner, readdir: script} = s, path) do
     called(s, :readdir, path)
 
-    case script do
-      %{^path => {:names, names}} ->
+    case scripted(script, path) do
+      {:names, names} ->
         {:ok, names, s}
 
-      %{^path => result} ->
-        result
-
-      _ ->
+      nil ->
         with {:ok, names, inner} <- VFS.Mountable.readdir(inner, path),
              do: {:ok, names, %{s | inner: inner}}
+
+      result ->
+        result
     end
   end
 
@@ -78,6 +85,9 @@ defimpl VFS.Mountable, for: VFS.Test.Scripted do
   def rm(_, path, _), do: {:error, Error.new(:erofs, path: path)}
 
   def capabilities(_), do: MapSet.new([:read])
+
+  defp scripted(script, path) when is_function(script, 1), do: script.(path)
+  defp scripted(script, path), do: Map.get(script, path)
 
   defp called(%Scripted{spy: nil}, _op, _path), do: :ok
   defp called(%Scripted{spy: pid}, op, path), do: send(pid, {:called, op, path})

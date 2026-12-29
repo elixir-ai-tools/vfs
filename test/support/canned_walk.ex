@@ -1,8 +1,9 @@
 defmodule VFS.Test.CannedWalk do
   @moduledoc false
   # A backend with its own `walk/3`: every op is forwarded to `:inner`
-  # except `walk/3`, which yields `:walk` as given, whatever the root
-  # and the options. Stands in for a native walk that does not honour
+  # except `walk/3`, which yields the elements of `:walk` that are at or
+  # under the root (and any error with no path), whatever the options.
+  # Stands in for a native walk that does not honour
   # `strict: true`, or that reports an error the default walker never
   # would (one with no path).
 
@@ -39,7 +40,15 @@ defimpl VFS.Mountable, for: VFS.Test.CannedWalk do
          do: {:ok, stream, %{c | inner: inner}}
   end
 
-  def walk(%CannedWalk{walk: walk}, _root, _opts), do: walk
+  def walk(%CannedWalk{walk: walk}, root, _opts) do
+    Stream.filter(walk, fn
+      {:error, %Error{path: nil}} -> true
+      {:error, %Error{path: path}} -> under?(path, root)
+      {path, _stat} -> under?(path, root)
+    end)
+  end
+
+  defp under?(path, root), do: match?({:ok, _}, VFS.Path.relative_to(path, root))
 
   def write_file(_, path, _, _), do: {:error, Error.new(:erofs, path: path)}
   def mkdir(_, path, _), do: {:error, Error.new(:erofs, path: path)}

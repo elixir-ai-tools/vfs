@@ -176,9 +176,12 @@ defprotocol VFS.Mountable do
   namespaces, database cursors). The default walker pulls one entry at a
   time from each directory's readdir output.
 
-  When the mount table contains overlapping mounts, walk respects
-  longest-prefix shadowing — paths reachable only through a shadowed
-  prefix are not yielded, matching `read_file/2`'s point-lookup behavior.
+  A mount table yields only what `read_file/2` can reach. It lists a
+  directory that has a mount below it with `readdir/2` and walks each
+  entry on its own, so an impl with its own `walk/3` that has another
+  mount inside it is asked to walk the entries of such a directory one
+  by one, never a path another mount covers, and its `walk/3` and
+  `readdir/2` must agree on what a directory holds. See `VFS.walk/3`.
   """
   @spec walk(t, path, keyword) :: Enumerable.t({path, VFS.Stat.t()} | {:error, VFS.Error.t()})
   def walk(impl, root, opts)

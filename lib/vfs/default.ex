@@ -151,7 +151,7 @@ defmodule VFS.Default do
   def __walk_error__(_not_an_error_struct, path) do
     VFS.Error.new(:eio,
       path: path,
-      message: ":eio at #{path}: the backend returned an error that is not a %VFS.Error{}"
+      message: ":eio: the backend returned an error that is not a %VFS.Error{}"
     )
   end
 
