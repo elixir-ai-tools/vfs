@@ -153,7 +153,14 @@ defmodule VFS do
   point, it is replaced. Mounts are kept sorted by mountpoint length
   (longest first) so longest-prefix routing is a linear scan.
 
-  Raises `ArgumentError` if `backend` does not implement `VFS.Mountable`.
+  Raises `ArgumentError` if `backend` is not a filesystem — a struct
+  that implements `VFS.Mountable`. A plain map of files is not one;
+  build a filesystem from it with `VFS.Memory.new/1` first.
+
+  The message describes the rejected argument's shape. For a plain map
+  it prints up to three of the map's own keys (they are the paths of a
+  would-be seed; each at most 300 bytes) and nothing else: no values,
+  and nothing from inside a key that is itself a map, list or tuple.
 
   ## Examples
 
@@ -161,16 +168,36 @@ defmodule VFS do
       iex> {:ok, "1", _fs} = VFS.read_file(fs, "/repo/x")
       iex> :ok
       :ok
+
+      iex> VFS.mount(VFS.new(), "/data", %{"/a.txt" => "x"})
+      ** (ArgumentError) VFS.mount/3 expects a filesystem (a struct that implements VFS.Mountable) as its third argument, got: a plain map of size 1 with keys "/a.txt". To mount a map of files, build a filesystem from it with VFS.Memory.new/1.
   """
   @spec mount(t(), String.t(), Mountable.t()) :: t()
-  def mount(%__MODULE__{} = vfs, mountpoint, backend) when is_struct(backend) do
-    assert_implemented!(backend)
+  def mount(%__MODULE__{} = vfs, mountpoint, backend) do
+    assert_filesystem!(backend)
 
     mp = VPath.normalize(mountpoint)
     others = Enum.reject(vfs.mounts, fn {p, _} -> p == mp end)
     # BYTE length, not String.length/1: __synthetic_dir__/2's early exit depends on it.
     sorted = [{mp, backend} | others] |> Enum.sort_by(fn {p, _} -> -byte_size(p) end)
     %{vfs | mounts: sorted}
+  end
+
+  defp assert_filesystem!(backend) when is_struct(backend), do: assert_implemented!(backend)
+
+  # A map of files is the natural thing to try, so it gets its own hint.
+  defp assert_filesystem!(backend) when is_map(backend) do
+    raise ArgumentError,
+          "VFS.mount/3 expects a filesystem (a struct that implements VFS.Mountable) " <>
+            "as its third argument, got: #{__describe__(backend, :argument)}. " <>
+            "To mount a map of files, build a filesystem from it with VFS.Memory.new/1."
+  end
+
+  defp assert_filesystem!(backend) do
+    raise ArgumentError,
+          "VFS.mount/3 expects a filesystem (a struct that implements VFS.Mountable, " <>
+            "such as VFS.Memory.new/1 returns) as its third argument, " <>
+            "got: #{__describe__(backend, :argument)}"
   end
 
   @doc """
@@ -1192,6 +1219,108 @@ defmodule VFS do
       end
     )
   end
+
+  # ── internal: rendering rejected arguments in error messages ─────────────
+  #
+  # Argument-error messages reach end users of downstream packages (and
+  # their logs), and the rejected argument is typically a seed: a map or
+  # list of file CONTENTS. Two rules follow, shared with `VFS.Memory`:
+  #
+  #   * `__describe__/2` reports a term's shape, never its content. What
+  #     it may render depends on the term's role (see `t:role/0`).
+  #   * `__show__/1` renders a path (or atom) in at most
+  #     `@max_shown_bytes` (+ an ellipsis), so the bound does not rest
+  #     on `inspect/2` limits being honoured.
+
+  @max_shown_bytes 300
+  @sampled_keys 3
+
+  # Where the described term sits, which decides what is safe to print:
+  #
+  #   * `:argument` — the whole rejected argument. An atom is printed.
+  #     A plain map is a candidate seed (only `VFS.mount/3` gets here
+  #     with one), so its keys are paths: up to three are printed.
+  #   * `:key` — a key of a seed map. An atom is printed; a map is not
+  #     expanded.
+  #   * `:contents` — a seed value. File contents: nothing of it is
+  #     printed, not an atom and not a map's keys (a decoded JSON object
+  #     passed as contents has data for keys).
+  @typep role :: :argument | :key | :contents
+
+  @doc false
+  @spec __show__(binary | atom) :: String.t()
+  def __show__(term) when is_binary(term) or is_atom(term) do
+    term |> inspect(limit: 100, printable_limit: 100) |> cap()
+  end
+
+  defp cap(text) when byte_size(text) <= @max_shown_bytes, do: text
+
+  defp cap(text) do
+    # A byte-offset cut can land inside a multi-byte character; keep
+    # only the valid prefix so the message is always valid UTF-8.
+    case :unicode.characters_to_binary(binary_part(text, 0, @max_shown_bytes)) do
+      {_incomplete_or_error, valid, _rest} -> valid <> "..."
+      whole -> whole <> "..."
+    end
+  end
+
+  @doc false
+  @spec __describe__(term, role) :: String.t()
+  def __describe__(term, _role) when is_boolean(term) or is_nil(term), do: inspect(term)
+  def __describe__(term, :contents) when is_atom(term), do: "an atom"
+  def __describe__(term, _role) when is_atom(term), do: __show__(term)
+  def __describe__(term, _role) when is_binary(term), do: "a binary of byte_size #{byte_size(term)}"
+
+  def __describe__(term, _role) when is_bitstring(term),
+    do: "a bitstring of bit_size #{bit_size(term)}"
+
+  def __describe__(term, _role) when is_integer(term), do: "an integer"
+  def __describe__(term, _role) when is_float(term), do: "a float"
+  def __describe__(term, _role) when is_tuple(term), do: "a tuple of size #{tuple_size(term)}"
+  def __describe__(term, _role) when is_function(term), do: "a function"
+  def __describe__(term, _role) when is_pid(term), do: "a pid"
+  def __describe__(term, _role) when is_reference(term), do: "a reference"
+  def __describe__(term, _role) when is_port(term), do: "a port"
+  def __describe__(%mod{}, _role), do: "a %#{__show__(mod)}{} struct"
+  def __describe__(map, _role) when map_size(map) == 0, do: "an empty plain map"
+
+  def __describe__(map, :argument) when is_map(map) do
+    keys = map |> :maps.iterator() |> sample_keys(@sampled_keys) |> Enum.map_join(", ", &key/1)
+    more = if map_size(map) > @sampled_keys, do: ", ...", else: ""
+    "a plain map of size #{map_size(map)} with keys #{keys}#{more}"
+  end
+
+  def __describe__(map, _role) when is_map(map), do: "a plain map of size #{map_size(map)}"
+  def __describe__(list, _role), do: list_shape(list, 0, true)
+
+  # An iterator, not `Map.keys/1`: the map can hold millions of entries
+  # and only the first few are shown.
+  defp sample_keys(_iterator, 0), do: []
+
+  defp sample_keys(iterator, n) do
+    case :maps.next(iterator) do
+      {key, _value, next} -> [key | sample_keys(next, n - 1)]
+      :none -> []
+    end
+  end
+
+  # Described as a `:key`, never as an `:argument`: a map used as a key
+  # is data, not a seed, and expanding it would fan out without bound.
+  defp key(key) when is_binary(key), do: __show__(key)
+  defp key(key), do: __describe__(key, :key)
+
+  # One pass, and safe on improper lists (`length/1` raises on those).
+  defp list_shape([{path, _contents} | rest], n, pairs?) when is_binary(path),
+    do: list_shape(rest, n + 1, pairs?)
+
+  defp list_shape([_ | rest], n, _pairs?), do: list_shape(rest, n + 1, false)
+  defp list_shape([], 0, _pairs?), do: "an empty list"
+
+  defp list_shape([], n, true),
+    do: "a list of length #{n} whose elements look like {path, contents} pairs"
+
+  defp list_shape([], n, false), do: "a list of length #{n}"
+  defp list_shape(_improper_tail, _n, _pairs?), do: "an improper list"
 
   # ── helpers used by the defimpl below ────────────────────────────────────
 

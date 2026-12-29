@@ -1477,6 +1477,145 @@ defmodule VFS.ContractsTest do
     end
   end
 
+  describe "adversarial inputs: VFS.Memory.new/1 rejects anything that is not a plain map" do
+    # `new/1`'s @spec takes a map. Hosts hand it lists of pairs, keyword
+    # lists, nil, structs — each must be an ArgumentError that names the
+    # function, never a FunctionClauseError (says nothing useful) and
+    # never a silently empty backend (a Range used to yield one,
+    # because the seed comprehension skipped non-pair elements).
+    property "any non-map term raises ArgumentError naming VFS.Memory.new/1" do
+      check all term <- non_plain_map_term(), max_runs: 300 do
+        error = assert_raise ArgumentError, fn -> VFS.Memory.new(term) end
+        assert error.message =~ "VFS.Memory.new/1 expects a map"
+      end
+    end
+
+    property "the message stays bounded however large the argument is" do
+      check all n <- integer(1_000..5_000), max_runs: 10 do
+        huge = for i <- 1..n, do: {"/file-#{i}", String.duplicate("x", 1_000)}
+        error = assert_raise ArgumentError, fn -> VFS.Memory.new(huge) end
+        assert byte_size(error.message) < 2_000
+      end
+    end
+  end
+
+  describe "adversarial inputs: VFS.Memory.new/1 shows the offending relative path" do
+    property "any relative seed path raises ArgumentError whose message contains that path" do
+      check all path <- relative_path(), max_runs: 200 do
+        error = assert_raise ArgumentError, fn -> VFS.Memory.new(%{path => "x"}) end
+        assert error.message =~ "VFS.Memory.new/1"
+        assert error.message =~ "absolute"
+        assert error.message =~ inspect(path)
+      end
+    end
+
+    property "VFS.Path.normalize/1 on any relative path names that path" do
+      check all path <- relative_path(), max_runs: 200 do
+        error = assert_raise ArgumentError, fn -> VFS.Path.normalize(path) end
+        assert error.message =~ inspect(path)
+      end
+    end
+  end
+
+  describe "adversarial inputs: VFS.mount/3 rejects anything that is not a filesystem" do
+    # Documented on `VFS.mount/3`: "Raises `ArgumentError` if `backend`
+    # is not a filesystem — a struct that implements `VFS.Mountable`."
+    # That has to hold for every term, at the call — not as a
+    # FunctionClauseError here or a protocol error at first use.
+    property "any term that does not implement VFS.Mountable raises ArgumentError" do
+      check all term <- one_of([non_plain_map_term(), term()]), max_runs: 300 do
+        error = assert_raise ArgumentError, fn -> VFS.mount(VFS.new(), "/data", term) end
+        assert error.message =~ "VFS.Mountable"
+      end
+    end
+
+    property "any plain map is pointed at VFS.Memory.new/1" do
+      check all files <- map_of(string(:printable, max_length: 10), binary(max_length: 10)),
+                max_runs: 100 do
+        error = assert_raise ArgumentError, fn -> VFS.mount(VFS.new(), "/data", files) end
+        assert error.message =~ "VFS.mount/3 expects a filesystem"
+        assert error.message =~ "VFS.Memory.new/1"
+      end
+    end
+  end
+
+  describe "adversarial inputs: argument errors never echo file contents" do
+    # Seeds carry file CONTENTS (a `.env`, a token file). Downstream
+    # packages forward `Exception.message/1` to their own users and
+    # logs, so a message may show paths and shapes but never a value.
+    property "VFS.Memory.new/1 messages never contain a seed value" do
+      check all secret <- secret(),
+                path <- member_of(["/.env", ".env", "", "/a/../.env"]),
+                bad <- bad_seed(path, secret),
+                max_runs: 300 do
+        error = assert_raise ArgumentError, fn -> VFS.Memory.new(bad) end
+        refute error.message =~ "sk-live-"
+      end
+    end
+
+    # The keys of the map given to `mount/3` itself ARE printed: it is a
+    # candidate seed, so they are paths. Nothing below that level is.
+    property "VFS.mount/3 messages never contain a value from a map or list of files" do
+      check all secret <- secret(),
+                path <- member_of(["/.env", ".env", ""]),
+                bad <-
+                  one_of([
+                    member_of([
+                      %{path => secret},
+                      %{path => String.to_atom(secret)},
+                      [{path, secret}],
+                      {path, secret},
+                      secret,
+                      [secret]
+                    ]),
+                    map(secret_container(secret), &%{path => &1}),
+                    map(secret_container(secret), &%{&1 => "x"}),
+                    map(secret_container(secret), &[{path, &1}]),
+                    map(secret_container(secret), &[&1]),
+                    map(secret_container(secret), &{:ok, &1})
+                  ]),
+                max_runs: 300 do
+        error = assert_raise ArgumentError, fn -> VFS.mount(VFS.new(), "/data", bad) end
+        refute error.message =~ "sk-live-"
+      end
+    end
+  end
+
+  describe "adversarial inputs: argument error messages have a hard size bound" do
+    # `inspect/2` limits are advisory: a custom `Inspect` impl can
+    # ignore them (VFS.Test.LoudInspect renders 1 MB). The bound must
+    # hold anyway, and the message must stay valid UTF-8 after any
+    # truncation.
+    @max_message_bytes 2_000
+
+    property "VFS.Memory.new/1: any argument built around a loud or huge term stays bounded" do
+      check all bad <- oversized_argument(), max_runs: 100 do
+        error = assert_raise ArgumentError, fn -> VFS.Memory.new(bad) end
+        assert byte_size(error.message) < @max_message_bytes
+        assert String.valid?(error.message)
+      end
+    end
+
+    property "VFS.mount/3: any argument built around a loud or huge term stays bounded" do
+      check all bad <- oversized_argument(), max_runs: 100 do
+        error = assert_raise ArgumentError, fn -> VFS.mount(VFS.new(), "/data", bad) end
+        assert byte_size(error.message) < @max_message_bytes
+        assert String.valid?(error.message)
+      end
+    end
+
+    property "VFS.Memory.new/1: any relative path, however long, gives a bounded valid message" do
+      check all char <- member_of(["a", "é", "日", "😀", <<0>>, <<255>>]),
+                n <- integer(1..2_000),
+                max_runs: 100 do
+        path = String.duplicate(char, n)
+        error = assert_raise ArgumentError, fn -> VFS.Memory.new(%{path => "x"}) end
+        assert byte_size(error.message) < @max_message_bytes
+        assert String.valid?(error.message)
+      end
+    end
+  end
+
   describe "adversarial inputs: stream_read opts never crash" do
     setup do
       mem = VFS.Memory.new(%{"/x" => "a\nb\nc\nd\n"})
@@ -2306,6 +2445,140 @@ defmodule VFS.ContractsTest do
       constant(nil),
       constant(~c"charlist"),
       map_of(atom(:alphanumeric), integer(), max_length: 2)
+    ])
+  end
+
+  # Everything `VFS.Memory.new/1` must refuse: every term that is not a
+  # plain map — structs included (maps underneath, but never a seed).
+  # None of these implements VFS.Mountable.
+  defp non_plain_map_term do
+    one_of([
+      filter(term(), &(not is_map(&1))),
+      constant(nil),
+      constant([]),
+      list_of({string(:printable, max_length: 10), binary(max_length: 10)}, max_length: 3),
+      keyword_of(binary(max_length: 10)),
+      tuple({string(:printable, max_length: 10), binary(max_length: 10)}),
+      bitstring(max_length: 40),
+      list_of(one_of([term(), map_of(term(), term(), max_length: 2)]), max_length: 3),
+      member_of([
+        self(),
+        make_ref(),
+        hd(Port.list()),
+        fn -> :ok end,
+        &VFS.Memory.new/1,
+        <<1::3>>,
+        [1 | 2],
+        [{"/a", "x"} | :tail],
+        {%{"/a" => "x"}, [%{}]},
+        Stream.map([{"/a", "x"}], & &1),
+        MapSet.new(),
+        MapSet.new([{"/a", "x"}]),
+        1..3,
+        %URI{},
+        ~D[2026-01-01],
+        %VFS.Test.LoudInspect{}
+      ])
+    ])
+  end
+
+  # Printable strings, plus raw bytes: non-UTF-8 sequences and NULs are
+  # what a path from a network response or a tool call can contain.
+  defp relative_path do
+    one_of([
+      string(:printable, max_length: 40),
+      binary(max_length: 40),
+      map(binary(max_length: 20), &("a" <> <<0>> <> &1)),
+      map(binary(max_length: 20), &(<<255, 254>> <> &1))
+    ])
+    |> filter(&(not String.starts_with?(&1, "/")))
+  end
+
+  defp secret do
+    map(string(:alphanumeric, min_length: 8, max_length: 40), &("sk-live-" <> &1))
+  end
+
+  # Every way a secret-bearing value can sit in an argument that
+  # `VFS.Memory.new/1` rejects: wrong container, wrong value type,
+  # relative path, file/directory conflict, root as a file — and, for a
+  # seed value or a non-path seed key, the secret buried at any depth
+  # (a decoded JSON object passed as file contents is the realistic one).
+  defp bad_seed(path, secret) do
+    one_of([
+      member_of([
+        [{path, secret}],
+        [{path, secret} | secret],
+        [secret],
+        [{String.to_atom(secret), secret}],
+        {path, secret},
+        secret,
+        MapSet.new([{path, secret}]),
+        %{path => String.to_charlist(secret)},
+        %{path => String.to_atom(secret)},
+        %{:env => secret},
+        %{".env" => secret},
+        %{"" => secret},
+        %{"/" => secret},
+        %{"/a" => secret, "/a/b" => secret}
+      ]),
+      map(secret_container(secret), &%{path => &1}),
+      map(secret_container(secret), &%{&1 => "x"}),
+      map(secret_container(secret), &%{&1 => secret}),
+      map(secret_container(secret), &[{path, &1}])
+    ])
+  end
+
+  # A non-binary, non-atom term holding the secret as a map KEY, an atom
+  # (as key or value), or a binary, wrapped in 0..3 more containers.
+  defp secret_container(secret) do
+    atom = String.to_atom(secret)
+
+    leaf =
+      member_of([
+        %{secret => 1},
+        %{atom => 1},
+        %{1 => secret},
+        %{1 => atom},
+        %{%{secret => 1} => 2},
+        [secret],
+        [atom],
+        {secret, atom}
+      ])
+
+    bind(integer(0..3), &wrapped(leaf, &1))
+  end
+
+  defp wrapped(gen, 0), do: gen
+
+  defp wrapped(gen, depth) do
+    gen
+    |> bind(&member_of([%{"k" => &1}, %{&1 => "v"}, %{&1 => &1}, [&1], {:ok, &1}]))
+    |> wrapped(depth - 1)
+  end
+
+  # Arguments whose naive `inspect/1` is enormous, in every position a
+  # message might render: top level, map key, map value, list element.
+  defp oversized_argument do
+    loud = %VFS.Test.LoudInspect{}
+    big = String.duplicate("s", 100_000)
+
+    member_of([
+      loud,
+      [loud],
+      [{"/a", loud}],
+      {loud, loud},
+      %{loud => "x"},
+      %{"/a" => loud},
+      %{"/a" => List.duplicate(big, 50)},
+      %{{loud, big} => "x"},
+      %{"/a" => %{loud => big}},
+      %{big => "x"},
+      %{String.to_atom(String.duplicate("a", 255)) => "x"},
+      List.duplicate({big, big}, 100),
+      Map.new(1..100, &{String.duplicate("k", 10_000) <> "#{&1}", &1}),
+      Map.new(1..100, &{"rel/" <> String.duplicate("k", 10_000) <> "#{&1}", "x"}),
+      big,
+      String.to_atom(String.duplicate("a", 255))
     ])
   end
 

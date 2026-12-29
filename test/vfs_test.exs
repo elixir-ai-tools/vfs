@@ -59,6 +59,86 @@ defmodule VFSTest do
         VFS.mount(VFS.new(), "/uri", %URI{})
       end
     end
+
+    test "a plain map of files says a filesystem is expected and points to VFS.Memory.new/1" do
+      error =
+        assert_raise ArgumentError, fn ->
+          VFS.mount(VFS.new(), "/data", %{"/a.txt" => "x"})
+        end
+
+      assert error.message ==
+               "VFS.mount/3 expects a filesystem (a struct that implements VFS.Mountable) " <>
+                 "as its third argument, got: a plain map of size 1 with keys \"/a.txt\". " <>
+                 "To mount a map of files, build a filesystem from it with VFS.Memory.new/1."
+    end
+
+    test "a plain map shows a sample of its keys and never its values" do
+      files = Map.new(1..5, &{"/file-#{&1}", "CONTENTS-#{&1}"})
+      error = assert_raise ArgumentError, fn -> VFS.mount(VFS.new(), "/data", files) end
+
+      assert error.message =~
+               ~s|got: a plain map of size 5 with keys "/file-1", "/file-2", "/file-3", ...|
+
+      refute error.message =~ "CONTENTS"
+
+      three = %{"/a" => "1", "/b" => "2", "/c" => "3"}
+      error = assert_raise ArgumentError, fn -> VFS.mount(VFS.new(), "/data", three) end
+      assert error.message =~ ~s|got: a plain map of size 3 with keys "/a", "/b", "/c". To mount|
+
+      four = Map.put(three, "/d", "4")
+      error = assert_raise ArgumentError, fn -> VFS.mount(VFS.new(), "/data", four) end
+      assert error.message =~ ~s|of size 4 with keys "/a", "/b", "/c", .... To mount|
+
+      error = assert_raise ArgumentError, fn -> VFS.mount(VFS.new(), "/data", %{}) end
+      assert error.message =~ "got: an empty plain map. To mount"
+
+      error = assert_raise ArgumentError, fn -> VFS.mount(VFS.new(), "/data", %{{1, 2} => 3}) end
+      assert error.message =~ "got: a plain map of size 1 with keys a tuple of size 2. To mount"
+    end
+
+    test "a map used as a key of the mounted map is not expanded" do
+      # Only the top-level map is a candidate seed whose keys are paths.
+      # A map nested as a key is data, and expanding it would fan out.
+      nested = %{%{"inner-key" => 1, %{"deeper-key" => 1} => 2} => "x", :atom_key => "y"}
+      error = assert_raise ArgumentError, fn -> VFS.mount(VFS.new(), "/data", nested) end
+
+      assert error.message =~
+               "got: a plain map of size 2 with keys :atom_key, a plain map of size 2. To mount"
+
+      refute error.message =~ "inner-key"
+      refute error.message =~ "deeper-key"
+    end
+
+    test "a list, a binary, an atom and nil say a filesystem is expected and describe the value" do
+      for {value, shown} <- [
+            {[{"/a.txt", "x"}],
+             "a list of length 1 whose elements look like {path, contents} pairs"},
+            {"/a.txt", "a binary of byte_size 6"},
+            {:memory, ":memory"},
+            {nil, "nil"}
+          ] do
+        error = assert_raise ArgumentError, fn -> VFS.mount(VFS.new(), "/data", value) end
+
+        assert error.message ==
+                 "VFS.mount/3 expects a filesystem (a struct that implements VFS.Mountable, " <>
+                   "such as VFS.Memory.new/1 returns) as its third argument, got: #{shown}"
+      end
+    end
+
+    test "a huge plain map does not produce a huge message" do
+      huge = Map.new(1..10_000, &{"/file-#{&1}", String.duplicate("x", 10_000)})
+      error = assert_raise ArgumentError, fn -> VFS.mount(VFS.new(), "/data", huge) end
+      assert byte_size(error.message) < 2_000
+    end
+
+    test "a rejected backend leaves no mount behind and correct calls are unchanged" do
+      fs = VFS.new()
+      assert_raise ArgumentError, fn -> VFS.mount(fs, "/data", %{}) end
+      assert VFS.mounts(fs) == []
+
+      mem = VFS.Memory.new(%{"/a.txt" => "x"})
+      assert [{"/data", ^mem}] = fs |> VFS.mount("/data", mem) |> VFS.mounts()
+    end
   end
 
   describe "umount/2" do
