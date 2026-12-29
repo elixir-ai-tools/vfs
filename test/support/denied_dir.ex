@@ -3,15 +3,22 @@ defmodule VFS.Test.DeniedDir do
   # Wraps a backend and refuses `readdir/2` with `:eacces` on the listed
   # directories, while still answering `stat/2` and `stream_read/3` for
   # everything beneath them — a directory you may traverse by name but
-  # not list. The default `walk/3` skips such a subtree silently, which
-  # is what the tests using this backend pin down.
+  # not list. `:no_stat` lists paths whose `stat/2` is refused the same
+  # way while `readdir/2` still names them. A lenient `walk/3` skips
+  # both silently; a strict one reports them.
 
-  @type t :: %__MODULE__{inner: VFS.Mountable.t(), denied: [VFS.Path.t()]}
+  @type t :: %__MODULE__{
+          inner: VFS.Mountable.t(),
+          denied: [VFS.Path.t()],
+          no_stat: [VFS.Path.t()]
+        }
   @enforce_keys [:inner, :denied]
-  defstruct [:inner, :denied]
+  defstruct [:inner, :denied, no_stat: []]
 
-  @spec new(VFS.Mountable.t(), [String.t()]) :: t()
-  def new(inner, denied), do: %__MODULE__{inner: inner, denied: denied}
+  @spec new(VFS.Mountable.t(), [String.t()], keyword) :: t()
+  def new(inner, denied, opts \\ []) do
+    %__MODULE__{inner: inner, denied: denied, no_stat: Keyword.get(opts, :no_stat, [])}
+  end
 end
 
 defimpl VFS.Mountable, for: VFS.Test.DeniedDir do
@@ -25,8 +32,13 @@ defimpl VFS.Mountable, for: VFS.Test.DeniedDir do
     {exists, %{d | inner: inner}}
   end
 
-  def stat(%DeniedDir{inner: inner} = d, path) do
-    with {:ok, stat, inner} <- VFS.Mountable.stat(inner, path), do: {:ok, stat, %{d | inner: inner}}
+  def stat(%DeniedDir{inner: inner, no_stat: no_stat} = d, path) do
+    if path in no_stat do
+      {:error, Error.new(:eacces, path: path)}
+    else
+      with {:ok, stat, inner} <- VFS.Mountable.stat(inner, path),
+           do: {:ok, stat, %{d | inner: inner}}
+    end
   end
 
   def readdir(%DeniedDir{inner: inner, denied: denied} = d, path) do

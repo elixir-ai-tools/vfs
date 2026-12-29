@@ -480,6 +480,28 @@ defmodule VFS.ConformanceCase do
           end
         end
 
+        test "strict: true reports a root that does not exist; lenient yields nothing" do
+          # A backend with its own walk/3 that ignores :strict fails
+          # here: it yields nothing either way.
+          assert [{:error, %Error{kind: :enoent, path: "/does/not/exist"}}] =
+                   fresh() |> VFS.walk("/does/not/exist", strict: true) |> Enum.to_list()
+
+          assert fresh() |> VFS.walk("/does/not/exist") |> Enum.to_list() == []
+        end
+
+        test "strict: true over a tree with nothing unlistable is the same walk" do
+          if writable?() do
+            fs = fresh()
+            {:ok, fs} = VFS.write_file(fs, "/a", "")
+            {:ok, fs} = VFS.write_file(fs, "/b/sub/d", "")
+
+            for opts <- [[], [include_dirs: true], [max_depth: 1]] do
+              assert fs |> VFS.walk("/", [strict: true] ++ opts) |> Enum.sort() ==
+                       fs |> VFS.walk("/", opts) |> Enum.sort()
+            end
+          end
+        end
+
         test "max_depth: 0 yields no files" do
           if writable?() do
             fs = fresh()
