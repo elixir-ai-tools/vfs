@@ -435,6 +435,258 @@ defmodule VFS.ContractsTest do
   end
 
   # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: capabilities_at/2 answers for the mount that owns the path
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # `capabilities/1` of a mount table is what every mount shares, which
+  # cannot say whether one path is writable. `capabilities_at/2` is the
+  # per-path answer a caller uses to refuse a write before starting it.
+  # See issue #4.
+  describe "capabilities_at/2 — the owning mount's capabilities" do
+    test "a mount table answers per mount, a bare backend for itself" do
+      fs = mixed_mounts()
+
+      assert VFS.capabilities_at(fs, "/any/file") == VFS.capabilities(VFS.Memory.new())
+      assert VFS.capabilities_at(fs, "/svc/f") == VFS.capabilities(VFS.Test.AppService.new())
+
+      assert VFS.capabilities_at(fs, "/ro/../ro/a") ==
+               VFS.capabilities(VFS.Test.GitFake.commit(%{}))
+
+      assert VFS.capabilities_at(VFS.Memory.new(), "/x") == VFS.capabilities(VFS.Memory.new())
+    end
+
+    test "a path equal to a mountpoint is answered by that mount" do
+      fs = mixed_mounts()
+      ro = VFS.capabilities(VFS.Test.GitFake.commit(%{}))
+
+      assert VFS.capabilities_at(fs, "/ro") == ro
+      assert VFS.capabilities_at(fs, "/ro/") == ro
+      assert VFS.capabilities_at(fs, "/") == VFS.capabilities(VFS.Memory.new())
+      assert VFS.capabilities_at(fs, "/svc") == VFS.capabilities(VFS.Test.AppService.new())
+    end
+
+    test "a name that only extends a mountpoint belongs to the mount around it" do
+      fs = mixed_mounts()
+
+      assert :write in VFS.capabilities_at(fs, "/rox")
+      assert :write in VFS.capabilities_at(fs, "/ro2/f")
+      assert :write in VFS.capabilities_at(fs, "/ro/../f")
+      refute :write in VFS.capabilities_at(fs, "/x/../ro/f")
+      refute :write in VFS.capabilities_at(fs, "//ro//f/")
+    end
+
+    test "a path that neither a mount nor a synthetic directory covers has no capabilities" do
+      fs = VFS.new() |> VFS.mount("/repo", VFS.Memory.new())
+      assert VFS.capabilities_at(fs, "/elsewhere") == MapSet.new()
+      assert VFS.capabilities_at(fs, "/repox") == MapSet.new()
+      assert VFS.capabilities_at(VFS.new(), "/") == MapSet.new()
+    end
+
+    test "a synthetic directory above a mount is readable and nothing more" do
+      fs = VFS.new() |> VFS.mount("/a/b", VFS.Memory.new())
+
+      for dir <- ["/", "/a", "/a/", "/x/../a"] do
+        assert VFS.capabilities_at(fs, dir) == MapSet.new([:read])
+        assert {true, _} = VFS.exists?(fs, dir)
+        assert {:ok, _names, _} = VFS.readdir(fs, dir)
+      end
+
+      assert VFS.capabilities_at(fs, "/a/c") == MapSet.new()
+      assert VFS.capabilities_at(fs, "/ab") == MapSet.new()
+    end
+
+    test "a synthetic directory inside a nested mount table is readable too" do
+      inner = VFS.new() |> VFS.mount("/a/b", VFS.Memory.new())
+      fs = VFS.new() |> VFS.mount("/n", inner)
+
+      assert VFS.capabilities_at(fs, "/") == MapSet.new([:read])
+      assert VFS.capabilities_at(fs, "/n") == MapSet.new([:read])
+      assert VFS.capabilities_at(fs, "/n/a") == MapSet.new([:read])
+      assert VFS.capabilities_at(fs, "/n/c") == MapSet.new()
+      assert :write in VFS.capabilities_at(fs, "/n/a/b/f")
+    end
+
+    test "a path a mount owns is answered by that mount even above a deeper mount" do
+      fs =
+        VFS.new()
+        |> VFS.mount("/", VFS.Test.GitFake.commit(%{}))
+        |> VFS.mount("/a/b", VFS.Memory.new())
+
+      ro = VFS.capabilities(VFS.Test.GitFake.commit(%{}))
+      assert VFS.capabilities_at(fs, "/") == ro
+      assert VFS.capabilities_at(fs, "/a") == ro
+      assert VFS.capabilities_at(fs, "/a/b") == VFS.capabilities(VFS.Memory.new())
+    end
+
+    test "a writable mount under a read-only one wins for its own subtree only" do
+      fs =
+        VFS.new()
+        |> VFS.mount("/ro", VFS.Test.GitFake.commit(%{}))
+        |> VFS.mount("/ro/tmp", VFS.Memory.new())
+
+      assert :write in VFS.capabilities_at(fs, "/ro/tmp/f")
+      assert :write in VFS.capabilities_at(fs, "/ro/tmp")
+      refute :write in VFS.capabilities_at(fs, "/ro/tmpx")
+      refute :write in VFS.capabilities_at(fs, "/ro/tmp/../f")
+    end
+
+    test "a nested mount table is followed to the backend that owns the path" do
+      inner =
+        VFS.new()
+        |> VFS.mount("/ro", VFS.Test.GitFake.commit(%{}))
+        |> VFS.mount("/", VFS.Memory.new())
+
+      fs = VFS.new() |> VFS.mount("/n", inner)
+
+      assert :write in VFS.capabilities_at(fs, "/n/file")
+      refute :write in VFS.capabilities_at(fs, "/n/ro/file")
+      # What the nested table as a whole shares is narrower than either.
+      refute :write in VFS.capabilities(fs)
+    end
+
+    test "a relative path raises like the other helpers, whatever the impl" do
+      populated = mixed_mounts()
+
+      for impl <- [VFS.new(), populated, VFS.Memory.new()], path <- ["rel", "", nil, 123] do
+        assert_raise ArgumentError, ~r/must be absolute/, fn ->
+          VFS.capabilities_at(impl, path)
+        end
+
+        assert_raise ArgumentError, ~r/must be absolute/, fn -> VFS.exists?(impl, path) end
+      end
+    end
+
+    property ":write at a path is exactly whether the owning mount accepts a write there" do
+      check all spec <- routing_spec(),
+                path <- routing_path(),
+                max_runs: 500 do
+        fs = build_routing_table(spec)
+        caps = VFS.capabilities_at(fs, path)
+
+        # The whole set, against a model of routing that shares no code
+        # with the implementation.
+        assert caps == model_capabilities(spec, model_segments(path)),
+               "capabilities_at(#{inspect(spec)}, #{inspect(path)}) = #{inspect(caps)}"
+
+        # And the claim callers act on, against what a write really does.
+        assert :write in caps == write_accepted?(fs, path),
+               "write gate disagrees with write_file for #{inspect(spec)} at #{inspect(path)}"
+      end
+    end
+
+    property "adversarial path: a MapSet, or the ArgumentError the other helpers raise" do
+      populated = mixed_mounts()
+
+      check all path <- one_of([term(), string(:printable), binary(), routing_path()]),
+                impl <- member_of([VFS.Memory.new(), VFS.new(), populated]),
+                max_runs: 300 do
+        expected = outcome(fn -> VFS.exists?(impl, path) end)
+
+        case outcome(fn -> VFS.capabilities_at(impl, path) end) do
+          {:ok, caps} ->
+            assert %MapSet{} = caps
+            assert {:ok, _} = expected
+
+            assert {:ok, :write in caps} ==
+                     outcome(fn -> VFS.has_capabilities_at?(impl, path, :write) end)
+
+          {:raised, _} = raised ->
+            assert raised == expected
+            assert raised == outcome(fn -> VFS.has_capabilities_at?(impl, path, :write) end)
+            assert raised == outcome(fn -> VFS.has_capabilities_at?(impl, path, []) end)
+        end
+      end
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: has_capabilities_at?/3 is capabilities_at/2 asked a question
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # The predicate is the form a caller writes at a gate. It must never
+  # disagree with the set it is derived from, and a malformed third
+  # argument must raise rather than read as "no".
+  describe "has_capabilities_at?/3 — all of the owning mount's capabilities" do
+    test "a single capability, a list, and the empty list" do
+      fs = mixed_mounts()
+
+      assert VFS.has_capabilities_at?(fs, "/f", :write)
+      assert VFS.has_capabilities_at?(fs, "/f", [:read, :write, :mkdir])
+      refute VFS.has_capabilities_at?(fs, "/ro/f", :write)
+      refute VFS.has_capabilities_at?(fs, "/ro/f", [:read, :write])
+      assert VFS.has_capabilities_at?(fs, "/ro/f", [:read, :lazy])
+      assert VFS.has_capabilities_at?(fs, "/ro/f", [])
+      assert VFS.has_capabilities_at?(VFS.Memory.new(), "/f", :write)
+    end
+
+    test "a path no mount owns has none, a synthetic directory only :read" do
+      fs = VFS.new() |> VFS.mount("/a/b", VFS.Memory.new())
+
+      assert VFS.has_capabilities_at?(fs, "/a", :read)
+      refute VFS.has_capabilities_at?(fs, "/a", :write)
+      refute VFS.has_capabilities_at?(fs, "/elsewhere", :read)
+      assert VFS.has_capabilities_at?(fs, "/elsewhere", [])
+    end
+
+    test "a third argument that is not a capability or a list of them raises" do
+      fs = mixed_mounts()
+
+      for bad <- [
+            "write",
+            1,
+            nil,
+            true,
+            false,
+            %{},
+            {:write},
+            [:write, "read"],
+            [nil],
+            [:read | :write]
+          ] do
+        assert_raise ArgumentError, ~r/capability/, fn ->
+          VFS.has_capabilities_at?(fs, "/f", bad)
+        end
+      end
+    end
+
+    test "the path is validated even when no capability is asked for" do
+      assert_raise ArgumentError, ~r/must be absolute/, fn ->
+        VFS.has_capabilities_at?(VFS.Memory.new(), "rel", [])
+      end
+    end
+
+    property "equals asking capabilities_at/2 for every listed capability" do
+      check all spec <- routing_spec(),
+                path <- routing_path(),
+                wanted <- list_of(capability_gen(), max_length: 4),
+                one <- capability_gen(),
+                max_runs: 300 do
+        fs = build_routing_table(spec)
+        caps = VFS.capabilities_at(fs, path)
+
+        assert VFS.has_capabilities_at?(fs, path, wanted) == Enum.all?(wanted, &(&1 in caps))
+        assert VFS.has_capabilities_at?(fs, path, one) == one in caps
+        assert VFS.has_capabilities_at?(fs, path, [one]) == one in caps
+      end
+    end
+
+    property "adversarial third argument: a boolean or ArgumentError, never a crash" do
+      fs = mixed_mounts()
+
+      check all wanted <- term(), max_runs: 300 do
+        case outcome(fn -> VFS.has_capabilities_at?(fs, "/f", wanted) end) do
+          {:ok, answer} ->
+            assert is_boolean(answer)
+            assert capability_shape?(wanted)
+
+          {:raised, {ArgumentError, _message}} ->
+            refute capability_shape?(wanted)
+        end
+      end
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
   # CONTRACT: readdir listings never contain duplicate names
   # ─────────────────────────────────────────────────────────────────────
   #
@@ -1035,6 +1287,126 @@ defmodule VFS.ContractsTest do
           do: b
 
     paths -- bad
+  end
+
+  # ── capabilities_at/2 routing: generators and an independent model ──
+
+  @routing_mountpoints ["/", "/ro", "/ro/tmp", "/svc", "/a/b", "/n"]
+
+  # Segments chosen to collide: `..`, `.`, empty segments (a doubled
+  # slash), mountpoint names, and names that merely extend one.
+  @routing_segments ["ro", "rox", "ro2", "tmp", "tmpx", "svc", "a", "b", "ab", "n", "f"] ++
+                      ["..", ".", ""]
+
+  defp leaf_kind, do: member_of([:memory, :read_only, :app_service])
+
+  defp routing_mounts(kind_gen) do
+    list_of(tuple({member_of(@routing_mountpoints), kind_gen}), max_length: 5)
+    |> map(fn mounts -> Enum.uniq_by(mounts, &elem(&1, 0)) end)
+  end
+
+  defp routing_spec do
+    routing_mounts(
+      frequency([{4, leaf_kind()}, {1, map(routing_mounts(leaf_kind()), &{:nested, &1})}])
+    )
+  end
+
+  defp routing_path do
+    gen all segments <- list_of(member_of(@routing_segments), max_length: 6),
+            trailing <- member_of(["", "/"]) do
+      "/" <> Enum.join(segments, "/") <> trailing
+    end
+  end
+
+  defp capability_gen do
+    member_of([:read, :write, :mkdir, :lazy, :native_walk, :native_stream_read, :made_up])
+  end
+
+  defp build_routing_table(spec) do
+    Enum.reduce(spec, VFS.new(), fn {mp, kind}, fs -> VFS.mount(fs, mp, routing_backend(kind)) end)
+  end
+
+  defp routing_backend(:memory), do: VFS.Memory.new()
+  defp routing_backend(:read_only), do: VFS.Test.GitFake.commit(%{})
+  defp routing_backend(:app_service), do: VFS.Test.AppService.new()
+  defp routing_backend({:nested, spec}), do: build_routing_table(spec)
+
+  # Model of path resolution on segment lists, written without VFS.Path.
+  defp model_segments(path) do
+    path
+    |> String.split("/")
+    |> Enum.reduce([], fn
+      seg, acc when seg in ["", "."] -> acc
+      "..", acc -> Enum.drop(acc, 1)
+      seg, acc -> [seg | acc]
+    end)
+    |> Enum.reverse()
+  end
+
+  defp model_capabilities(spec, segments) do
+    owners =
+      for {mp, kind} <- spec,
+          mp_segments = model_segments(mp),
+          List.starts_with?(segments, mp_segments),
+          do: {length(mp_segments), mp_segments, kind}
+
+    case Enum.max_by(owners, &elem(&1, 0), fn -> nil end) do
+      {_, mp_segments, {:nested, inner}} ->
+        model_capabilities(inner, Enum.drop(segments, length(mp_segments)))
+
+      {_, _, kind} ->
+        VFS.capabilities(routing_backend(kind))
+
+      nil ->
+        above_a_mount? =
+          Enum.any?(spec, fn {mp, _} -> List.starts_with?(model_segments(mp), segments) end)
+
+        if above_a_mount?, do: MapSet.new([:read]), else: MapSet.new()
+    end
+  end
+
+  # Whether the mount that owns `path` takes a write. A refusal by the
+  # mount is `:erofs`/`:enotsup`, or `:enoent` when no mount is there.
+  # Any other failure (`:eisdir` at a mount's root, say) is about this
+  # one path, not the mount, so ask again one level down: `zz_probe` is
+  # no mountpoint segment, so it is owned by whatever owns `path`.
+  defp write_accepted?(fs, path, probe? \\ true) do
+    case VFS.write_file(fs, path, "x") do
+      {:ok, _fs} ->
+        true
+
+      {:error, %VFS.Error{kind: kind}} when kind in [:erofs, :enotsup, :enoent] ->
+        false
+
+      {:error, %VFS.Error{} = err} ->
+        if probe? do
+          write_accepted?(fs, path <> "/zz_probe", false)
+        else
+          flunk("cannot classify the write at #{inspect(path)}: #{Exception.message(err)}")
+        end
+    end
+  end
+
+  defp outcome(fun) do
+    {:ok, fun.()}
+  rescue
+    e in ArgumentError -> {:raised, {ArgumentError, e.message}}
+  end
+
+  defp capability_shape?(term) when is_list(term) do
+    List.improper?(term) == false and Enum.all?(term, &capability_atom?/1)
+  end
+
+  defp capability_shape?(term), do: capability_atom?(term)
+
+  defp capability_atom?(term), do: is_atom(term) and term not in [nil, true, false]
+
+  # Two writable backends of different kinds and a read-only one.
+  defp mixed_mounts do
+    VFS.new()
+    |> VFS.mount("/", VFS.Memory.new())
+    |> VFS.mount("/svc", VFS.Test.AppService.new())
+    |> VFS.mount("/ro", VFS.Test.GitFake.commit(%{"/a" => "ro"}))
   end
 
   defp build_mount_table(spec) do
