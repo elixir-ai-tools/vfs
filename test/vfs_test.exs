@@ -59,6 +59,48 @@ defmodule VFSTest do
         VFS.mount(VFS.new(), "/uri", %URI{})
       end
     end
+
+    test "a plain map of files says a filesystem is expected and points to VFS.Memory.new/1" do
+      error =
+        assert_raise ArgumentError, fn ->
+          VFS.mount(VFS.new(), "/data", %{"/a.txt" => "x"})
+        end
+
+      assert error.message ==
+               "VFS.mount/3 expects a filesystem (a struct that implements VFS.Mountable) " <>
+                 "as its third argument, got a plain map: %{\"/a.txt\" => \"x\"}. " <>
+                 "To mount a map of files, build a filesystem from it with VFS.Memory.new/1."
+    end
+
+    test "a list, a binary, an atom and nil say a filesystem is expected and show the value" do
+      for {value, shown} <- [
+            {[{"/a.txt", "x"}], ~s([{"/a.txt", "x"}])},
+            {"/a.txt", ~s("/a.txt")},
+            {:memory, ":memory"},
+            {nil, "nil"}
+          ] do
+        error = assert_raise ArgumentError, fn -> VFS.mount(VFS.new(), "/data", value) end
+
+        assert error.message ==
+                 "VFS.mount/3 expects a filesystem (a struct that implements VFS.Mountable, " <>
+                   "such as VFS.Memory.new/1 returns) as its third argument, got: #{shown}"
+      end
+    end
+
+    test "a huge plain map does not produce a huge message" do
+      huge = Map.new(1..10_000, &{"/file-#{&1}", String.duplicate("x", 10_000)})
+      error = assert_raise ArgumentError, fn -> VFS.mount(VFS.new(), "/data", huge) end
+      assert byte_size(error.message) < 2_000
+    end
+
+    test "a rejected backend leaves no mount behind and correct calls are unchanged" do
+      fs = VFS.new()
+      assert_raise ArgumentError, fn -> VFS.mount(fs, "/data", %{}) end
+      assert VFS.mounts(fs) == []
+
+      mem = VFS.Memory.new(%{"/a.txt" => "x"})
+      assert [{"/data", ^mem}] = fs |> VFS.mount("/data", mem) |> VFS.mounts()
+    end
   end
 
   describe "umount/2" do

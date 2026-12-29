@@ -80,7 +80,9 @@ defmodule VFS do
   point, it is replaced. Mounts are kept sorted by mountpoint length
   (longest first) so longest-prefix routing is a linear scan.
 
-  Raises `ArgumentError` if `backend` does not implement `VFS.Mountable`.
+  Raises `ArgumentError` if `backend` is not a filesystem — a struct
+  that implements `VFS.Mountable`. A plain map of files is not one;
+  build a filesystem from it with `VFS.Memory.new/1` first.
 
   ## Examples
 
@@ -88,16 +90,39 @@ defmodule VFS do
       iex> {:ok, "1", _fs} = VFS.read_file(fs, "/repo/x")
       iex> :ok
       :ok
+
+      iex> VFS.mount(VFS.new(), "/data", %{"/a.txt" => "x"})
+      ** (ArgumentError) VFS.mount/3 expects a filesystem (a struct that implements VFS.Mountable) as its third argument, got a plain map: %{"/a.txt" => "x"}. To mount a map of files, build a filesystem from it with VFS.Memory.new/1.
   """
   @spec mount(t(), String.t(), Mountable.t()) :: t()
-  def mount(%__MODULE__{} = vfs, mountpoint, backend) when is_struct(backend) do
-    assert_implemented!(backend)
+  def mount(%__MODULE__{} = vfs, mountpoint, backend) do
+    assert_filesystem!(backend)
 
     mp = VPath.normalize(mountpoint)
     others = Enum.reject(vfs.mounts, fn {p, _} -> p == mp end)
     sorted = [{mp, backend} | others] |> Enum.sort_by(fn {p, _} -> -byte_size(p) end)
     %{vfs | mounts: sorted}
   end
+
+  defp assert_filesystem!(backend) when is_struct(backend), do: assert_implemented!(backend)
+
+  # A map of files is the natural thing to try, so it gets its own hint.
+  defp assert_filesystem!(backend) when is_map(backend) do
+    raise ArgumentError,
+          "VFS.mount/3 expects a filesystem (a struct that implements VFS.Mountable) " <>
+            "as its third argument, got a plain map: #{show(backend)}. " <>
+            "To mount a map of files, build a filesystem from it with VFS.Memory.new/1."
+  end
+
+  defp assert_filesystem!(backend) do
+    raise ArgumentError,
+          "VFS.mount/3 expects a filesystem (a struct that implements VFS.Mountable, " <>
+            "such as VFS.Memory.new/1 returns) as its third argument, got: #{show(backend)}"
+  end
+
+  # The argument can be an arbitrarily large map of file contents, and
+  # the message reaches end users of downstream packages — keep it short.
+  defp show(term), do: inspect(term, limit: 5, printable_limit: 100)
 
   @doc """
   Remove the mount at `mountpoint`. No-op if no such mount.

@@ -674,6 +674,69 @@ defmodule VFS.ContractsTest do
     end
   end
 
+  describe "adversarial inputs: VFS.Memory.new/1 rejects anything that is not a plain map" do
+    # `new/1`'s @spec takes a map. Hosts hand it lists of pairs, keyword
+    # lists, nil, structs — each must be an ArgumentError that names the
+    # function, never a FunctionClauseError (says nothing useful) and
+    # never a silently empty backend (a Range used to yield one,
+    # because the seed comprehension skipped non-pair elements).
+    property "any non-map term raises ArgumentError naming VFS.Memory.new/1" do
+      check all term <- non_plain_map_term(), max_runs: 200 do
+        error = assert_raise ArgumentError, fn -> VFS.Memory.new(term) end
+        assert error.message =~ "VFS.Memory.new/1 expects a map"
+      end
+    end
+
+    property "the message stays bounded however large the argument is" do
+      check all n <- integer(1_000..5_000), max_runs: 10 do
+        huge = for i <- 1..n, do: {"/file-#{i}", String.duplicate("x", 1_000)}
+        error = assert_raise ArgumentError, fn -> VFS.Memory.new(huge) end
+        assert byte_size(error.message) < 2_000
+      end
+    end
+  end
+
+  describe "adversarial inputs: VFS.Memory.new/1 shows the offending relative path" do
+    property "any relative seed path raises ArgumentError whose message contains that path" do
+      check all path <- relative_path(), max_runs: 200 do
+        error = assert_raise ArgumentError, fn -> VFS.Memory.new(%{path => "x"}) end
+        assert error.message =~ "VFS.Memory.new/1"
+        assert error.message =~ "absolute"
+        assert error.message =~ inspect(path)
+      end
+    end
+
+    property "VFS.Path.normalize/1 on any relative path names that path" do
+      check all path <- relative_path(), max_runs: 200 do
+        error = assert_raise ArgumentError, fn -> VFS.Path.normalize(path) end
+        assert error.message =~ inspect(path)
+      end
+    end
+  end
+
+  describe "adversarial inputs: VFS.mount/3 rejects anything that is not a filesystem" do
+    # Documented on `VFS.mount/3`: "Raises `ArgumentError` if `backend`
+    # does not implement `VFS.Mountable`." That has to hold for every
+    # term, at the call — not as a FunctionClauseError here or a
+    # protocol error at first use.
+    property "any term that does not implement VFS.Mountable raises ArgumentError" do
+      check all term <- one_of([non_plain_map_term(), map_of(term(), term(), max_length: 3)]),
+                max_runs: 200 do
+        error = assert_raise ArgumentError, fn -> VFS.mount(VFS.new(), "/data", term) end
+        assert error.message =~ "VFS.Mountable"
+      end
+    end
+
+    property "any plain map is pointed at VFS.Memory.new/1" do
+      check all files <- map_of(string(:printable, max_length: 10), binary(max_length: 10)),
+                max_runs: 100 do
+        error = assert_raise ArgumentError, fn -> VFS.mount(VFS.new(), "/data", files) end
+        assert error.message =~ "VFS.mount/3 expects a filesystem"
+        assert error.message =~ "VFS.Memory.new/1"
+      end
+    end
+  end
+
   describe "adversarial inputs: stream_read opts never crash" do
     setup do
       mem = VFS.Memory.new(%{"/x" => "a\nb\nc\nd\n"})
@@ -766,6 +829,27 @@ defmodule VFS.ContractsTest do
       constant(~c"charlist"),
       map_of(atom(:alphanumeric), integer(), max_length: 2)
     ])
+  end
+
+  # Everything `VFS.Memory.new/1` must refuse: non-maps, and structs
+  # (maps underneath, but never a seed). None implements VFS.Mountable.
+  defp non_plain_map_term do
+    one_of([
+      integer(),
+      float(),
+      atom(:alphanumeric),
+      binary(max_length: 20),
+      constant(nil),
+      constant([]),
+      list_of({string(:printable, max_length: 10), binary(max_length: 10)}, max_length: 3),
+      keyword_of(binary(max_length: 10)),
+      tuple({string(:printable, max_length: 10), binary(max_length: 10)}),
+      member_of([MapSet.new(), MapSet.new([{"/a", "x"}]), 1..3, %URI{}, ~D[2026-01-01]])
+    ])
+  end
+
+  defp relative_path do
+    filter(string(:printable, max_length: 50), &(not String.starts_with?(&1, "/")))
   end
 
   defp ancestors_of("/"), do: []

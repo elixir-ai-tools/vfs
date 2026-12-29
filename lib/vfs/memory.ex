@@ -39,9 +39,14 @@ defmodule VFS.Memory do
 
   Raises `ArgumentError` if the seed is malformed:
 
+    * The seed must be a plain map. A list of `{path, contents}` pairs,
+      a keyword list, `nil`, or a struct is rejected — convert a list of
+      pairs with `Map.new/1` first.
     * Every key must be a path binary and every value a binary —
       anything else fails here, at construction, instead of deferring
       the crash to the first `stat`/`read`.
+    * Every path must be absolute (start with `/`). The message shows
+      the offending path.
     * The literal `"/"` cannot be a file (root is always a directory).
     * No two paths can be in a strict path-segment-prefix relationship
       (e.g. `%{"/a" => "...", "/a/b" => "..."}` is rejected — `/a`
@@ -65,9 +70,20 @@ defmodule VFS.Memory do
 
       iex> VFS.Memory.new(%{"/a" => "f", "/a/b" => "c"})
       ** (ArgumentError) VFS.Memory seed has conflicting paths: "/a" is a file but "/a/b" places a child under it. A path cannot be both a file and a directory.
+
+      iex> VFS.Memory.new([{"/a.txt", "hi"}])
+      ** (ArgumentError) VFS.Memory.new/1 expects a map of absolute paths to binary contents, e.g. %{"/notes.txt" => "hello"}, got: [{"/a.txt", "hi"}]. Convert a list of {path, contents} pairs with Map.new/1.
+
+      iex> VFS.Memory.new(%{"notes.txt" => "hi"})
+      ** (ArgumentError) VFS.Memory.new/1 seed paths must be absolute (start with `/`), got: "notes.txt"
   """
   @spec new(%{optional(String.t()) => binary}) :: t()
-  def new(initial \\ %{}) when is_map(initial) do
+  def new(initial \\ %{})
+
+  # A struct is a map underneath but never a seed: a Range would
+  # enumerate to zero `{path, contents}` pairs and silently build an
+  # empty backend.
+  def new(initial) when is_map(initial) and not is_struct(initial) do
     normalized =
       for {path, content} <- initial, into: %{} do
         validate_entry!(path, content)
@@ -87,6 +103,23 @@ defmodule VFS.Memory do
     end)
   end
 
+  def new(other) when is_list(other) do
+    raise ArgumentError,
+          expected_map_message(other) <>
+            ". Convert a list of {path, contents} pairs with Map.new/1."
+  end
+
+  def new(other), do: raise(ArgumentError, expected_map_message(other))
+
+  defp expected_map_message(given) do
+    "VFS.Memory.new/1 expects a map of absolute paths to binary contents, " <>
+      "e.g. %{\"/notes.txt\" => \"hello\"}, got: #{show(given)}"
+  end
+
+  # These messages reach end users of downstream packages, and the
+  # argument can be an arbitrarily large seed — keep the echo short.
+  defp show(term), do: inspect(term, limit: 5, printable_limit: 100)
+
   # Seeds come from external sources (config files, DB dumps,
   # LLM-generated tool calls); a non-binary key or value must fail here
   # with a clear message, not as a FunctionClauseError at first read.
@@ -101,7 +134,12 @@ defmodule VFS.Memory do
             "got: #{inspect(content)}"
   end
 
-  defp validate_entry!(_path, _content), do: :ok
+  defp validate_entry!("/" <> _, _content), do: :ok
+
+  defp validate_entry!(path, _content) do
+    raise ArgumentError,
+          "VFS.Memory.new/1 seed paths must be absolute (start with `/`), got: #{show(path)}"
+  end
 
   # Reject seeds that would produce contradictory state.
   #
