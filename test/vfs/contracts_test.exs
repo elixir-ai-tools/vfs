@@ -2579,7 +2579,12 @@ defmodule VFS.ContractsTest do
 
     test "an error reading any one file fails the whole call with that error" do
       # UnreadableDir lists `/ok` as a regular file but cannot read it.
+      # It also has a directory it cannot list, which a strict walk
+      # reports first; `strict: false` leaves the read error to see.
       assert {:error, %VFS.Error{kind: :enotsup, path: "/ok"}} =
+               VFS.contents(VFS.Test.UnreadableDir.new(), strict: false)
+
+      assert {:error, %VFS.Error{kind: :eacces, path: "/borked"}} =
                VFS.contents(VFS.Test.UnreadableDir.new())
 
       fs =
@@ -2587,7 +2592,8 @@ defmodule VFS.ContractsTest do
         |> VFS.mount("/", VFS.Memory.new(%{"/fine" => "x"}))
         |> VFS.mount("/m", VFS.Test.UnreadableDir.new())
 
-      assert {:error, %VFS.Error{kind: :enotsup, path: "/m/ok", mount: "/m"}} = VFS.contents(fs)
+      assert {:error, %VFS.Error{kind: :enotsup, path: "/m/ok", mount: "/m"}} =
+               VFS.contents(fs, strict: false)
     end
   end
 
@@ -2776,25 +2782,27 @@ defmodule VFS.ContractsTest do
       end
     end
 
-    test "known limitation: a walk that never yields is not stopped by any bound" do
-      # The infinite subtree under /subdir is shadowed by the Memory
-      # mount, so the mount table discards its entries one by one and
-      # the walk runs on without yielding anything to count.
-      # `VFS.walk(fs, "/") |> Enum.take(3)` hangs on the same input;
-      # that is `walk/3`'s behaviour, documented on `contents/2`.
+    test "an endless subtree that a mount covers is not walked at all" do
+      # The infinite subtree under /subdir belongs to the Memory mount
+      # there, so the table never asks the root backend to walk it. (It
+      # used to: every entry was discarded one by one and the walk ran
+      # on without yielding. What is left of "a walk that never yields"
+      # is pinned as a known limitation under "a walk agrees with
+      # stat/2 and readdir/2 through the table".)
       fs =
         VFS.new()
         |> VFS.mount("/", VFS.Test.InfiniteTree.new())
         |> VFS.mount("/subdir", VFS.Memory.new())
 
-      # "/subdir", "/" and "/file" are yielded; a fourth entry never is.
-      assert {:ok, {:error, %VFS.Error{kind: :einval, path: "/file"}}} =
+      assert {:ok, [{"/", _}, {"/file", _}, {"/subdir", _}]} =
+               within_one_second(fn ->
+                 fs |> VFS.walk("/", include_dirs: true) |> Enum.to_list()
+               end)
+
+      assert {:ok, {:ok, %{"/file" => _}, _}} = within_one_second(fn -> VFS.contents(fs) end)
+
+      assert {:ok, {:error, %VFS.Error{kind: :einval, path: "/subdir"}}} =
                within_one_second(fn -> VFS.contents(fs, max_entries: 2) end)
-
-      assert nil ==
-               within(100, fn -> VFS.contents(fs, max_entries: 3, max_files: 5, max_bytes: 100) end)
-
-      assert nil == within(100, fn -> fs |> VFS.walk("/") |> Enum.take(3) end)
     end
 
     test "diff/3 lists both sides before reading, so :max_bytes alone does not stop it" do
@@ -2891,14 +2899,20 @@ defmodule VFS.ContractsTest do
 
     test "different stat sizes mean changed without reading the old side" do
       # `before` cannot be read at all, so a read of it would fail the call.
+      # (`strict: false` here and below: UnreadableDir also has a
+      # directory it cannot list, and these tests are about reads.)
       before = VFS.Test.UnreadableDir.new()
       later = VFS.Memory.new(%{"/ok" => "now longer"})
-      assert {:ok, %{changed: %{"/ok" => "now longer"}}, _} = VFS.diff(before, later)
+
+      assert {:ok, %{changed: %{"/ok" => "now longer"}}, _} =
+               VFS.diff(before, later, strict: false)
     end
 
     test "a removed file is never read" do
       before = VFS.Test.UnreadableDir.new()
-      assert {:ok, %{added: %{}, changed: %{}, removed: ["/ok"]}, _} = VFS.diff(before, VFS.new())
+
+      assert {:ok, %{added: %{}, changed: %{}, removed: ["/ok"]}, _} =
+               VFS.diff(before, VFS.new(), strict: false)
     end
 
     test "an error reading either side fails the whole call with that error" do
@@ -2906,23 +2920,802 @@ defmodule VFS.ContractsTest do
       same_size = VFS.Memory.new(%{"/ok" => ""})
 
       # later side: every file of `later` is read
-      assert {:error, %VFS.Error{kind: :enotsup, path: "/ok"}} = VFS.diff(VFS.new(), unreadable)
+      assert {:error, %VFS.Error{kind: :enotsup, path: "/ok"}} =
+               VFS.diff(VFS.new(), unreadable, strict: false)
+
       # before side: equal sizes force a read of the old file
-      assert {:error, %VFS.Error{kind: :enotsup, path: "/ok"}} = VFS.diff(unreadable, same_size)
+      assert {:error, %VFS.Error{kind: :enotsup, path: "/ok"}} =
+               VFS.diff(unreadable, same_size, strict: false)
     end
   end
 
   # ─────────────────────────────────────────────────────────────────────
-  # KNOWN LIMITATION (pinned): an unlistable directory is absent
+  # CONTRACT: a strict walk reports what it cannot list
   # ─────────────────────────────────────────────────────────────────────
   #
-  # The default `walk/3` skips a subtree whose `readdir/2` fails, without
-  # an error. `contents/2` and `diff/3` cover what `walk/3` can list, so
-  # the files under such a directory are missing from `contents/2` and,
-  # in a `diff/3`, show up as removed or not at all. Both `@doc`s say so.
-  # Surfacing the error is a change to `walk/3`'s contract; these tests
-  # pin today's behaviour so that change is made on purpose.
-  describe "known limitation: a directory whose readdir fails is skipped, not reported" do
+  # `walk/3` with `strict: true` yields `{:error, %VFS.Error{}}` in place
+  # of each directory whose `readdir/2` fails and each entry whose
+  # `stat/2` fails, and is otherwise the walk it would have been.
+  # `contents/2` and `diff/3` walk strictly unless told `strict: false`,
+  # so an unlistable directory fails the call instead of leaving a hole
+  # in an answer that looks complete.
+  describe "strict walk: a failed readdir or stat is reported, not skipped" do
+    property "walk(strict: true) = the lenient walk plus one error per unlistable directory" do
+      check all {files, denied} <- seed_with_denied_dirs(),
+                placement <- placement(),
+                max_runs: 200 do
+        {fs, prefix} = place(VFS.Test.DeniedDir.new(VFS.Memory.new(files), denied), placement)
+
+        {errors, entries} =
+          fs
+          |> VFS.walk("/", include_dirs: true, strict: true)
+          |> Enum.split_with(&match?({:error, _}, &1))
+
+        assert entries == fs |> VFS.walk("/", include_dirs: true) |> Enum.to_list()
+
+        assert errors |> Enum.map(fn {:error, err} -> err.path end) |> Enum.sort() ==
+                 denied |> reachable() |> Enum.map(&at(prefix, &1)) |> Enum.sort()
+
+        # The error is the one `readdir/2` gives for that path: same
+        # kind, same user-view path, same mount.
+        for {:error, %VFS.Error{kind: :eacces} = err} <- errors do
+          assert {:error, ^err} = VFS.readdir(fs, err.path)
+        end
+      end
+    end
+
+    property "contents/2 and diff/3 fail with the error of an unlistable directory, on either side" do
+      check all {files, denied} <- seed_with_denied_dirs(),
+                placement <- placement(),
+                max_runs: 200 do
+        clean = VFS.Memory.new(files)
+        {fs, prefix} = place(VFS.Test.DeniedDir.new(clean, denied), placement)
+        expected = denied |> reachable() |> Enum.map(&at(prefix, &1))
+
+        for result <- [
+              VFS.contents(fs),
+              VFS.diff(fs, clean),
+              VFS.diff(clean, fs),
+              VFS.diff(fs, fs),
+              VFS.contents(fs, strict: true)
+            ] do
+          assert {:error, %VFS.Error{kind: :eacces, path: path} = err} = result
+          assert path in expected
+          assert {:error, ^err} = VFS.readdir(fs, path)
+        end
+      end
+    end
+
+    property "a tree with nothing unlistable walks and reads the same, strict or not" do
+      check all spec_a <- any_backend_mount_table_spec(),
+                spec_b <- any_backend_mount_table_spec(),
+                max_runs: 200 do
+        a = build_any_backend_mount_table(spec_a)
+        b = build_any_backend_mount_table(spec_b)
+
+        assert a |> VFS.walk("/", include_dirs: true, strict: true) |> Enum.to_list() ==
+                 a |> VFS.walk("/", include_dirs: true) |> Enum.to_list()
+
+        assert {:ok, contents, _} = VFS.contents(a)
+        assert {:ok, ^contents, _} = VFS.contents(a, strict: false)
+        assert {:ok, diff, _} = VFS.diff(a, b)
+        assert {:ok, ^diff, _} = VFS.diff(a, b, strict: false)
+      end
+    end
+
+    property "a strict walk reports its root exactly when stat/2 of the root fails" do
+      roots = ["/", "/a", "/a/sub", "/a/sub/q", "/a/nope", "/nope", "/x", "/x/y", "/x/y/z/q", "/p"]
+
+      check all spec <- any_backend_mount_table_spec(),
+                root <- member_of(roots),
+                max_runs: 300 do
+        fs = build_any_backend_mount_table(spec)
+        walked = fs |> VFS.walk(root, include_dirs: true, strict: true) |> Enum.to_list()
+
+        case VFS.stat(fs, root) do
+          {:error, %VFS.Error{} = err} -> assert walked == [{:error, err}]
+          {:ok, _stat, _fs} -> refute Enum.any?(walked, &match?({:error, _}, &1))
+        end
+      end
+    end
+
+    test "the root of a table with no mounts is an empty walk, not an error" do
+      assert [] == VFS.new() |> VFS.walk("/", strict: true) |> Enum.to_list()
+      assert {:ok, %{}, _} = VFS.contents(VFS.new())
+
+      assert [{:error, %VFS.Error{kind: :enoent, path: "/nope", mount: nil}}] =
+               VFS.new() |> VFS.walk("/nope", strict: true) |> Enum.to_list()
+    end
+
+    test "an entry whose stat/2 fails is reported, file or directory, bare and mounted" do
+      mem = VFS.Memory.new(%{"/pub" => "p", "/secret/k" => "old"})
+
+      for no_stat <- ["/secret/k", "/secret"],
+          {fs, prefix} <- [
+            place(VFS.Test.DeniedDir.new(mem, [], no_stat: [no_stat]), :bare),
+            place(VFS.Test.DeniedDir.new(mem, [], no_stat: [no_stat]), {:mount, "/m"}),
+            place(VFS.Test.DeniedDir.new(mem, [], no_stat: [no_stat]), :nested)
+          ] do
+        path = at(prefix, no_stat)
+        assert {:error, %VFS.Error{kind: :eacces, path: ^path} = err} = VFS.stat(fs, path)
+
+        assert {:error, ^err} = VFS.contents(fs)
+        assert {:error, ^err} = VFS.diff(fs, mem)
+        assert {:error, ^err} = VFS.diff(mem, fs)
+
+        assert [{:error, ^err}] =
+                 fs |> VFS.walk("/", strict: true) |> Enum.filter(&match?({:error, _}, &1))
+
+        # Lenient, the entry is skipped as before.
+        refute fs |> VFS.walk("/") |> Enum.any?(&(elem(&1, 0) == path))
+      end
+    end
+
+    test "an error under a path another mount covers is dropped with the entries it hides" do
+      root = VFS.Test.DeniedDir.new(VFS.Memory.new(%{"/pub" => "p", "/a/old" => "x"}), ["/a"])
+      fs = VFS.new() |> VFS.mount("/", root) |> VFS.mount("/a", VFS.Memory.new(%{"/new" => "n"}))
+
+      assert {:ok, %{"/pub" => "p", "/a/new" => "n"}, _} = VFS.contents(fs)
+    end
+
+    test "an unlistable backend directory above a mount is still reported" do
+      root = VFS.Test.DeniedDir.new(VFS.Memory.new(%{"/x/f" => "1"}), ["/x"])
+      fs = VFS.new() |> VFS.mount("/", root) |> VFS.mount("/x/y", VFS.Memory.new(%{"/g" => "2"}))
+
+      assert {:error, %VFS.Error{kind: :eacces, path: "/x", mount: "/"} = err} =
+               VFS.readdir(fs, "/x")
+
+      assert {:error, ^err} = VFS.contents(fs)
+    end
+
+    test "an error with no path from a backend's own walk keeps its kind and gains the mount" do
+      canned = VFS.Test.CannedWalk.new(VFS.Memory.new(), [{:error, VFS.Error.new(:eio)}])
+
+      assert {:error, %VFS.Error{kind: :eio, path: nil, mount: nil}} = VFS.contents(canned)
+
+      assert {:error, %VFS.Error{kind: :eio, path: nil, mount: "/m"}} =
+               VFS.contents(VFS.mount(VFS.new(), "/m", canned))
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: a walk through a mount table agrees with the table's own
+  # stat/2 and readdir/2, synthetic directories included
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # At a path with a mount below it the table's `stat/2` is a directory
+  # whatever the backend says, and its `readdir/2` asks the backend. A
+  # walk that takes the backend's failed `stat/2` there to mean "nothing
+  # here" drops files that `readdir/2` lists and `read_file/2` reads:
+  # the hole a strict `contents/2` must not have.
+  describe "a walk agrees with stat/2 and readdir/2 through the table" do
+    property "strict contents/2 is every file the table's stat and readdir lead to, or an error" do
+      check all fs <- table_with_failures(), max_runs: 500 do
+        {files, errors} = reference_walk(fs, "/")
+
+        walked = fs |> VFS.walk("/", strict: true, include_dirs: true) |> Enum.to_list()
+        walk_errors = for {:error, err} <- walked, do: err
+        walk_files = for {path, %VFS.Stat{type: type}} <- walked, type != :directory, do: path
+
+        # No path is yielded twice, file or directory.
+        paths = for {path, %VFS.Stat{}} <- walked, do: path
+        assert paths == Enum.uniq(paths)
+
+        # Every error is the one stat/2 or readdir/2 gives for its path.
+        for err <- walk_errors do
+          assert {:error, err} in [reference_stat(fs, err.path), reference_readdir(fs, err.path)]
+        end
+
+        # Whatever the reference traversal could not list, the walk reports.
+        assert errors -- walk_errors == []
+        # And it yields every file the reference traversal reached.
+        assert files -- walk_files == []
+
+        # What contents/2 must be when nothing is unlisted: every file
+        # read by name, or the error of the first one that cannot be.
+        reads = Enum.map(files, &{&1, VFS.read_file(fs, &1)})
+        # A stat/2 that calls a directory a regular file makes a "file"
+        # that cannot be read; contents/2 may meet it before the walk
+        # meets what it cannot list.
+        unreadable = for {_, {:error, err}} <- reads, do: err
+
+        cond do
+          errors != [] ->
+            assert {:error, %VFS.Error{} = err} = VFS.contents(fs)
+            assert err in walk_errors or err in unreadable
+            assert {:error, %VFS.Error{} = err} = VFS.diff(fs, fs)
+            assert err in walk_errors or err in unreadable
+
+          unreadable == [] ->
+            assert walk_errors == []
+            assert Enum.sort(walk_files) == Enum.sort(files)
+            assert {:ok, contents, _} = VFS.contents(fs)
+            assert contents == Map.new(reads, fn {path, {:ok, bin, _}} -> {path, bin} end)
+            assert {:ok, %{added: %{}, changed: %{}, removed: []}, _} = VFS.diff(fs, fs)
+
+          true ->
+            assert walk_errors == []
+            assert {:error, %VFS.Error{} = err} = VFS.contents(fs)
+            assert err in unreadable
+        end
+
+        # The lenient walk is the strict one without its errors.
+        assert Enum.reject(walked, &match?({:error, _}, &1)) ==
+                 fs |> VFS.walk("/", include_dirs: true) |> Enum.to_list()
+      end
+    end
+
+    test "the property's generator reaches the complete branch often, and nested tables" do
+      sample = table_with_failures() |> Enum.take(400)
+      clean = Enum.count(sample, fn fs -> match?({_, []}, reference_walk(fs, "/")) end)
+
+      nested =
+        Enum.count(sample, fn %VFS{mounts: mounts} ->
+          Enum.any?(mounts, &match?({_, %VFS{}}, &1))
+        end)
+
+      assert clean >= 120, "only #{clean} of 400 generated tables had nothing unlisted"
+      assert nested >= 60, "only #{nested} of 400 generated tables had a nested table"
+    end
+
+    test "a backend that calls a synthetic directory a regular file is still asked what is in it" do
+      # An object store holding both the key `x` and the key `x/f`.
+      store = fn files ->
+        VFS.Test.Scripted.new(VFS.Memory.new(files), stat: %{"/x" => :regular})
+      end
+
+      sub = VFS.Memory.new(%{"/g" => "2"})
+      fs = VFS.new() |> VFS.mount("/", store.(%{"/x/f" => "1"})) |> VFS.mount("/x/y", sub)
+
+      assert {:ok, %VFS.Stat{type: :directory}, _} = VFS.stat(fs, "/x")
+      assert {:ok, ["f", "y"], _} = VFS.readdir(fs, "/x")
+      assert {:ok, "1", _} = VFS.read_file(fs, "/x/f")
+
+      for opts <- [[], [strict: true], [include_dirs: true, strict: true]] do
+        assert ["/x/f", "/x/y/g"] ==
+                 for({path, %VFS.Stat{type: :regular}} <- VFS.walk(fs, "/", opts), do: path)
+                 |> Enum.sort()
+      end
+
+      assert {:ok, %{"/x/f" => "1", "/x/y/g" => "2"}, _} = VFS.contents(fs)
+
+      later = VFS.new() |> VFS.mount("/", store.(%{"/x/f" => "9"})) |> VFS.mount("/x/y", sub)
+      assert {:ok, %{added: %{}, changed: %{"/x/f" => "9"}, removed: []}, _} = VFS.diff(fs, later)
+
+      # And when the listing of that path is refused, the walk says so.
+      eacces = {:error, VFS.Error.new(:eacces, path: "/x")}
+      denied = %{store.(%{"/x/f" => "1"}) | readdir: %{"/x" => eacces}}
+      fs = VFS.new() |> VFS.mount("/", denied) |> VFS.mount("/x/y", sub)
+
+      assert {:error, %VFS.Error{kind: :eacces, path: "/x", mount: "/"} = err} =
+               VFS.readdir(fs, "/x")
+
+      assert {:error, ^err} = VFS.contents(fs)
+      assert {:error, ^err} = VFS.diff(fs, fs)
+
+      # The mount below is reachable by name and still walked; the
+      # backend's "file" at /x is not a file through the table.
+      assert [{:error, ^err}, {"/x/y/g", _}] = fs |> VFS.walk("/", strict: true) |> Enum.to_list()
+
+      assert ["/", "/x/y", "/x/y/g"] ==
+               fs |> VFS.walk("/", include_dirs: true) |> Enum.map(&elem(&1, 0))
+    end
+
+    test "a streamed listing that names a mountpoint lists it once, in readdir/2 and in the walk" do
+      listing = fn
+        "/x" -> {:names, Stream.map(["y", "k", "y"], & &1)}
+        _ -> nil
+      end
+
+      root =
+        VFS.Test.Scripted.new(VFS.Memory.new(%{"/x/k" => "1", "/x/y/old" => "0"}), readdir: listing)
+
+      fs = VFS.new() |> VFS.mount("/", root) |> VFS.mount("/x/y", VFS.Memory.new(%{"/g" => "2"}))
+
+      assert {:ok, names, _} = VFS.readdir(fs, "/x")
+      assert ["y", "k"] == Enum.to_list(names)
+      assert ["/x/y/g", "/x/k"] == fs |> VFS.walk("/", strict: true) |> Enum.map(&elem(&1, 0))
+    end
+
+    test ":max_depth counts from each mount's root, and a directory past it is neither listed nor yielded" do
+      root =
+        VFS.Test.Scripted.new(VFS.Memory.new(%{"/a/b/c/f" => "1", "/a/b/k" => "2", "/top" => "3"}),
+          spy: self()
+        )
+
+      fs =
+        VFS.new()
+        |> VFS.mount("/", root)
+        |> VFS.mount("/a/b/c/m", VFS.Memory.new(%{"/g" => "4", "/d/h" => "5"}))
+
+      walk = fn opts -> fs |> VFS.walk("/", opts) |> Enum.map(&elem(&1, 0)) |> Enum.sort() end
+
+      assert ["/a/b/c/m/g", "/top"] == walk.(max_depth: 1)
+      # /a is at the root mount's limit: nothing at or below it is asked
+      # of that backend, only the mount is reached.
+      assert Enum.sort(drain_calls()) ==
+               [{:readdir, "/"}, {:stat, "/top"}]
+
+      assert ["/", "/a", "/a/b/c/m", "/a/b/c/m/d", "/a/b/c/m/g", "/top"] ==
+               walk.(max_depth: 1, include_dirs: true)
+
+      assert ["/", "/a/b/c/m"] == walk.(max_depth: 0, include_dirs: true)
+
+      assert ["/a/b/c/f", "/a/b/c/m/d/h", "/a/b/c/m/g", "/a/b/k", "/top"] == walk.([])
+      _ = drain_calls()
+    end
+
+    test "a backend's own walk is not asked about a synthetic directory, so nothing is yielded twice" do
+      # A native walk that yields /x/a and then reports /x unreadable.
+      mem = VFS.Memory.new(%{"/x/a" => "1"})
+      {:ok, stat, _} = VFS.stat(mem, "/x/a")
+
+      native =
+        VFS.Test.CannedWalk.new(mem, [{"/x/a", stat}, {:error, VFS.Error.new(:eio, path: "/x")}])
+
+      fs =
+        VFS.new() |> VFS.mount("/m", native) |> VFS.mount("/m/x/q", VFS.Memory.new(%{"/g" => "2"}))
+
+      # /m/x has a mount below it: the table lists it with readdir/2,
+      # which succeeds, and hands the walk only what is under it.
+      assert {:ok, ["a", "q"], _} = VFS.readdir(fs, "/m/x")
+
+      assert ["/m/x/a", "/m/x/q/g"] ==
+               fs |> VFS.walk("/", strict: true) |> Enum.map(&elem(&1, 0)) |> Enum.sort()
+
+      assert {:ok, %{"/m/x/a" => "1", "/m/x/q/g" => "2"}, _} = VFS.contents(fs)
+
+      # With no mount below /x the walk is the backend's, error included.
+      assert {:error, %VFS.Error{kind: :eio, path: "/m/x", mount: "/m"}} =
+               VFS.contents(VFS.mount(VFS.new(), "/m", native))
+    end
+
+    test "a synthetic directory is listed once, whether or not the backend's listing names it" do
+      mem = VFS.Memory.new(%{"/x/k" => "1", "/x/y/deep" => "2"})
+      enoent = {:error, VFS.Error.new(:enoent, path: "/x")}
+
+      for script <- [
+            [],
+            [stat: %{"/x" => enoent}],
+            [stat: %{"/x" => enoent}, readdir: %{"/x" => {:names, ["k"]}}]
+          ] do
+        root = VFS.Test.Scripted.new(mem, script)
+
+        fs =
+          VFS.new() |> VFS.mount("/", root) |> VFS.mount("/x/y/z", VFS.Memory.new(%{"/g" => "3"}))
+
+        assert ["/x/k", "/x/y/deep", "/x/y/z/g"] ==
+                 fs |> VFS.walk("/", strict: true) |> Enum.map(&elem(&1, 0)) |> Enum.sort()
+      end
+    end
+
+    test "an unbounded listing at a synthetic directory stays lazy, and the mounts below come first" do
+      names = Stream.map(Stream.iterate(0, &(&1 + 1)), &Integer.to_string/1)
+
+      endless =
+        VFS.Test.Scripted.new(VFS.Memory.new(),
+          stat: fn path -> {:error, VFS.Error.new(:eacces, path: path)} end,
+          readdir: fn
+            "/" -> {:names, names}
+            _ -> nil
+          end
+        )
+
+      fs =
+        VFS.new()
+        |> VFS.mount("/", endless)
+        |> VFS.mount("/m", VFS.Memory.new(%{"/a" => "1", "/b" => "2"}))
+
+      assert {:ok, [{"/m/a", _}, {"/m/b", _}]} =
+               within_one_second(fn -> fs |> VFS.walk("/") |> Enum.take(2) end)
+
+      # Strict, every name that cannot be stat'ed is an element, so the
+      # walk keeps yielding and contents/2 fails on the first.
+      assert {:ok, [{"/m/a", _}, {"/m/b", _}, {:error, %VFS.Error{kind: :eacces, path: "/0"}}]} =
+               within_one_second(fn -> fs |> VFS.walk("/", strict: true) |> Enum.take(3) end)
+
+      assert {:ok, {:error, %VFS.Error{kind: :eacces, path: "/0"}}} =
+               within_one_second(fn -> VFS.contents(fs) end)
+    end
+
+    @tag :known_limitation
+    test "known limitation: a lenient walk asked for more than an unbounded, unstat-able listing has" do
+      # The table lists / with the backend's readdir/2 whatever its
+      # stat/2 says, as VFS.readdir/2 does; lenient, each of the endless
+      # names is skipped and nothing is ever yielded. Before the table
+      # listed synthetic directories itself, the failed stat of / ended
+      # this walk. Same family as "a walk that never yields".
+      names = Stream.map(Stream.iterate(0, &(&1 + 1)), &Integer.to_string/1)
+
+      endless =
+        VFS.Test.Scripted.new(VFS.Memory.new(),
+          stat: fn path -> {:error, VFS.Error.new(:eacces, path: path)} end,
+          readdir: fn
+            "/" -> {:names, names}
+            _ -> nil
+          end
+        )
+
+      fs = VFS.new() |> VFS.mount("/", endless) |> VFS.mount("/m", VFS.Memory.new(%{"/a" => "1"}))
+
+      assert nil == within(100, fn -> fs |> VFS.walk("/") |> Enum.take(2) end)
+      assert nil == within(100, fn -> VFS.contents(fs, strict: false, max_entries: 5) end)
+    end
+
+    test "a backend whose stat of a prefix is :enoent while its readdir lists it" do
+      # A flat-key store: `/x/f` exists, `/x` has no entry of its own.
+      mem = VFS.Memory.new(%{"/x/f" => "1", "/pub" => "p"})
+      enoent = {:error, VFS.Error.new(:enoent, path: "/x")}
+      flat = VFS.Test.Scripted.new(mem, stat: %{"/x" => enoent})
+      fs = VFS.new() |> VFS.mount("/", flat) |> VFS.mount("/x/y", VFS.Memory.new(%{"/g" => "2"}))
+
+      assert {:ok, ["f", "y"], _} = VFS.readdir(fs, "/x")
+      assert {:ok, "1", _} = VFS.read_file(fs, "/x/f")
+
+      all = %{"/pub" => "p", "/x/f" => "1", "/x/y/g" => "2"}
+      assert {:ok, ^all, _} = VFS.contents(fs)
+      assert {:ok, ^all, _} = VFS.contents(fs, strict: false)
+
+      for opts <- [[], [strict: true]] do
+        assert ["/pub", "/x/f", "/x/y/g"] ==
+                 fs |> VFS.walk("/", opts) |> Enum.map(&elem(&1, 0)) |> Enum.sort()
+      end
+
+      changed =
+        VFS.Test.Scripted.new(VFS.Memory.new(%{"/x/f" => "2", "/pub" => "p"}),
+          stat: %{"/x" => enoent}
+        )
+
+      later =
+        VFS.new() |> VFS.mount("/", changed) |> VFS.mount("/x/y", VFS.Memory.new(%{"/g" => "2"}))
+
+      assert {:ok, %{added: %{}, changed: %{"/x/f" => "2"}, removed: []}, _} = VFS.diff(fs, later)
+
+      # Unmounted, nothing makes /x a directory: the backend's answer stands.
+      assert {:error, %VFS.Error{kind: :enoent, path: "/x"}} = VFS.contents(flat)
+    end
+
+    test "the backend's stat error at a synthetic directory is not the walk's: readdir decides" do
+      mem = VFS.Memory.new(%{"/x/f" => "1"})
+      sub = VFS.Memory.new(%{"/g" => "2"})
+
+      for kind <- [:eacces, :eio, :enoent, :enotdir] do
+        no_stat =
+          VFS.Test.Scripted.new(mem, stat: %{"/x" => {:error, VFS.Error.new(kind, path: "/x")}})
+
+        fs = VFS.new() |> VFS.mount("/", no_stat) |> VFS.mount("/x/y", sub)
+
+        assert {:ok, %VFS.Stat{type: :directory}, _} = VFS.stat(fs, "/x")
+        assert {:ok, ["f", "y"], _} = VFS.readdir(fs, "/x")
+        assert {:ok, %{"/x/f" => "1", "/x/y/g" => "2"}, _} = VFS.contents(fs)
+      end
+    end
+
+    test "a backend readdir that fails at a synthetic directory is reported unless it says nothing is there" do
+      mem = VFS.Memory.new(%{"/x/f" => "1"})
+      sub = VFS.Memory.new(%{"/g" => "2"})
+      stat_fails = %{"/x" => {:error, VFS.Error.new(:eacces, path: "/x")}}
+
+      for kind <- [:enoent, :enotdir] do
+        gone =
+          VFS.Test.Scripted.new(mem,
+            stat: stat_fails,
+            readdir: %{"/x" => {:error, VFS.Error.new(kind, path: "/x")}}
+          )
+
+        fs = VFS.new() |> VFS.mount("/", gone) |> VFS.mount("/x/y", sub)
+
+        assert {:ok, ["y"], _} = VFS.readdir(fs, "/x")
+        assert {:ok, %{"/x/y/g" => "2"}, _} = VFS.contents(fs)
+      end
+
+      for kind <- [:eacces, :eio] do
+        denied =
+          VFS.Test.Scripted.new(mem,
+            stat: stat_fails,
+            readdir: %{"/x" => {:error, VFS.Error.new(kind, path: "/x")}}
+          )
+
+        fs = VFS.new() |> VFS.mount("/", denied) |> VFS.mount("/x/y", sub)
+
+        assert {:error, %VFS.Error{kind: ^kind, path: "/x", mount: "/"} = err} =
+                 VFS.readdir(fs, "/x")
+
+        assert {:error, ^err} = VFS.contents(fs)
+        assert {:ok, %{"/x/y/g" => "2"}, _} = VFS.contents(fs, strict: false)
+      end
+    end
+
+    test "a child that is another mount's mountpoint is that mount's, mounts below it or not" do
+      # /x cannot be stat'ed or listed in the root backend, so the table
+      # goes by the synthetic children of /x. /x/y is one, and has a
+      # mount below it, but it is a mountpoint: the root backend's
+      # unreadable /x/y is shadowed and must not be asked about.
+      eio = fn path -> {:error, VFS.Error.new(:eio, path: path)} end
+      enoent = {:error, VFS.Error.new(:enoent, path: "/x")}
+
+      root =
+        VFS.Test.Scripted.new(VFS.Memory.new(%{"/x/y/hidden" => "h"}),
+          stat: %{"/x" => enoent},
+          readdir: %{"/x" => enoent, "/x/y" => eio.("/x/y")}
+        )
+
+      fs =
+        VFS.new()
+        |> VFS.mount("/", root)
+        |> VFS.mount("/x/y", VFS.Memory.new(%{"/k" => "1"}))
+        |> VFS.mount("/x/y/z", VFS.Memory.new(%{"/g" => "2"}))
+
+      assert {:ok, ["k", "z"], _} = VFS.readdir(fs, "/x/y")
+      assert {:ok, %{"/x/y/k" => "1", "/x/y/z/g" => "2"}, _} = VFS.contents(fs)
+    end
+
+    test "the children found below a synthetic directory respect :max_depth and :include_dirs" do
+      mem = VFS.Memory.new(%{"/x/f" => "1", "/x/d/deep" => "2", "/top" => "3"})
+
+      flat =
+        VFS.Test.Scripted.new(mem, stat: %{"/x" => {:error, VFS.Error.new(:enoent, path: "/x")}})
+
+      fs = VFS.new() |> VFS.mount("/", flat) |> VFS.mount("/x/y", VFS.Memory.new())
+      listable = VFS.new() |> VFS.mount("/", mem) |> VFS.mount("/x/y", VFS.Memory.new())
+
+      for opts <- [
+            [max_depth: 0],
+            [max_depth: 1],
+            [max_depth: 2],
+            [max_depth: 3],
+            [include_dirs: true, max_depth: 2],
+            [include_dirs: true]
+          ],
+          strict <- [[], [strict: true]] do
+        # `/x` itself is the one difference: the backend that can stat
+        # it yields it as a directory, the synthetic one is never yielded.
+        expected = listable |> VFS.walk("/", opts) |> Enum.reject(&(elem(&1, 0) == "/x"))
+        assert Enum.sort(expected) == fs |> VFS.walk("/", opts ++ strict) |> Enum.sort()
+      end
+    end
+
+    test "what a walk costs the backends: a bare walk of each, plus one listing per directory above a mount that its backend does not hold" do
+      a =
+        VFS.Test.Scripted.new(VFS.Memory.new(%{"/p" => "1", "/x/f" => "2", "/d/e/g" => "3"}),
+          spy: self()
+        )
+
+      b = VFS.Test.Scripted.new(VFS.Memory.new(%{"/q" => "4", "/r/s" => "5"}), spy: self())
+      fs = VFS.new() |> VFS.mount("/", a) |> VFS.mount("/x/y", b)
+
+      calls = fn fun ->
+        _ = Enum.to_list(fun.())
+        Enum.sort(drain_calls())
+      end
+
+      bare_a = calls.(fn -> VFS.Default.walk(a, "/", include_dirs: true) end)
+      bare_b = calls.(fn -> VFS.Default.walk(b, "/", include_dirs: true) end)
+      assert length(bare_a) + length(bare_b) == 17
+
+      # Every directory above the mount (/ and /x) is one the backend
+      # holds: the table's calls are the bare walks' calls.
+      for strict <- [[], [strict: true]] do
+        assert calls.(fn -> VFS.walk(fs, "/", [include_dirs: true] ++ strict) end) ==
+                 Enum.sort(bare_a ++ bare_b)
+
+        # Without :include_dirs the table does not stat those two.
+        assert calls.(fn -> VFS.walk(fs, "/", strict) end) ==
+                 Enum.sort(bare_a ++ bare_b) -- [{:stat, "/"}, {:stat, "/x"}]
+      end
+
+      # /s and /s/t are above a mount and the root backend holds
+      # neither. Each is asked for once: a listing, and with
+      # :include_dirs a stat. A bare walk would not have gone there.
+      deep = VFS.mount(fs, "/s/t/u", VFS.Memory.new(%{"/h" => "6"}))
+      extra = [{:readdir, "/s"}, {:readdir, "/s/t"}]
+
+      assert calls.(fn -> VFS.walk(deep, "/") end) ==
+               Enum.sort((bare_a ++ bare_b ++ extra) -- [{:stat, "/"}, {:stat, "/x"}])
+
+      assert calls.(fn -> VFS.walk(deep, "/", include_dirs: true) end) ==
+               Enum.sort(bare_a ++ bare_b ++ extra ++ [{:stat, "/s"}, {:stat, "/s/t"}])
+
+      # Rooted at a directory no backend holds: the same two listings
+      # and nothing else.
+      assert calls.(fn -> VFS.walk(deep, "/s") end) == extra
+
+      # Rooted below the mounts, in one backend: that backend's bare walk.
+      assert calls.(fn -> VFS.walk(deep, "/d") end) ==
+               calls.(fn -> VFS.Default.walk(a, "/d", []) end)
+    end
+
+    @tag :known_limitation
+    test "known limitation: a backend whose stat and readdir both deny a prefix it can read under" do
+      # Nothing the backend reports says /x/f is there, mounted or not,
+      # so no walk can find it. Complete means complete with respect to
+      # what the backends' readdir/2 and stat/2 report.
+      mem = VFS.Memory.new(%{"/x/f" => "1", "/pub" => "p"})
+      enoent = {:error, VFS.Error.new(:enoent, path: "/x")}
+      blind = VFS.Test.Scripted.new(mem, stat: %{"/x" => enoent}, readdir: %{"/x" => enoent})
+      fs = VFS.new() |> VFS.mount("/", blind) |> VFS.mount("/x/y", VFS.Memory.new(%{"/g" => "2"}))
+
+      assert {:ok, "1", _} = VFS.read_file(fs, "/x/f")
+      assert {:ok, ["y"], _} = VFS.readdir(fs, "/x")
+      assert {:ok, contents, _} = VFS.contents(fs)
+      refute is_map_key(contents, "/x/f")
+
+      # A listing that leaves a name out hides it the same way, in a
+      # directory with no mount below it; with one, the table adds the
+      # mount children and asks about each (the test before this one).
+      unnamed = VFS.Test.Scripted.new(mem, readdir: %{"/" => {:names, ["pub"]}})
+      assert {:ok, "1", _} = VFS.read_file(unnamed, "/x/f")
+      assert {:ok, %{"/pub" => "p"} = contents, _} = VFS.contents(unnamed)
+      refute is_map_key(contents, "/x/f")
+    end
+
+    test "a synthetic directory the backend's listing does not name is still asked about" do
+      # /x cannot be stat'ed, and its listing names k but not y; /x/y
+      # has a mount below it and files of this backend in it.
+      mem = VFS.Memory.new(%{"/x/k" => "1", "/x/y/deep" => "2"})
+
+      partial =
+        VFS.Test.Scripted.new(mem,
+          stat: %{"/x" => {:error, VFS.Error.new(:enoent, path: "/x")}},
+          readdir: %{"/x" => {:names, ["k"]}}
+        )
+
+      fs =
+        VFS.new() |> VFS.mount("/", partial) |> VFS.mount("/x/y/z", VFS.Memory.new(%{"/g" => "3"}))
+
+      assert {:ok, ["k", "y"], _} = VFS.readdir(fs, "/x")
+      assert {:ok, ["deep", "z"], _} = VFS.readdir(fs, "/x/y")
+
+      assert {:ok, %{"/x/k" => "1", "/x/y/deep" => "2", "/x/y/z/g" => "3"}, _} = VFS.contents(fs)
+
+      # And when the listing says there is nothing at /x at all.
+      gone = %{partial | readdir: %{"/x" => {:error, VFS.Error.new(:enoent, path: "/x")}}}
+      fs = VFS.new() |> VFS.mount("/", gone) |> VFS.mount("/x/y/z", VFS.Memory.new(%{"/g" => "3"}))
+
+      assert {:ok, ["y"], _} = VFS.readdir(fs, "/x")
+      assert {:ok, %{"/x/y/deep" => "2", "/x/y/z/g" => "3"}, _} = VFS.contents(fs)
+
+      # :max_depth counts from each mount's root: /x is at the cap of
+      # the root mount, so nothing below it is read there.
+      assert ["/x/y/z/g"] ==
+               fs |> VFS.walk("/", max_depth: 1, strict: true) |> Enum.map(&elem(&1, 0))
+    end
+  end
+
+  describe "a backend that breaks the error contract" do
+    test "a reason that is not a %VFS.Error{} is :eio at the path, not another exception" do
+      mem = VFS.Memory.new(%{"/pub" => "p", "/d/k" => "v"})
+
+      for {script, path} <- [
+            {[stat: %{"/pub" => {:error, :enoent}}], "/pub"},
+            {[readdir: %{"/d" => {:error, "secret backend detail"}}], "/d"},
+            {[stat: %{"/" => {:error, {:some, "secret backend detail"}}}], "/"}
+          ] do
+        bad = VFS.Test.Scripted.new(mem, script)
+
+        assert {:error, %VFS.Error{kind: :eio, path: ^path} = err} = VFS.contents(bad)
+        refute Exception.message(err) =~ "secret"
+        assert {:error, ^err} = VFS.diff(mem, bad)
+        assert {:ok, _, _} = VFS.contents(bad, strict: false)
+
+        fs = VFS.mount(VFS.new(), "/m", bad)
+        at = VFS.Path.join("/m", String.trim_leading(path, "/"))
+        assert {:error, %VFS.Error{kind: :eio, path: ^at, mount: "/m"}} = VFS.contents(fs)
+      end
+    end
+
+    test "under a nested table, strict or lenient, a walk returns and prints nothing of the backend's" do
+      boom = {:error, {:boom, "SECRET"}}
+      mem = VFS.Memory.new(%{"/x/f" => "1", "/pub" => "p"})
+      sub = VFS.Memory.new(%{"/g" => "2"})
+
+      for script <- [
+            [readdir: %{"/x" => boom}],
+            [stat: %{"/x" => boom}, readdir: %{"/x" => boom}],
+            [stat: %{"/pub" => boom}]
+          ] do
+        inner =
+          VFS.new() |> VFS.mount("/", VFS.Test.Scripted.new(mem, script)) |> VFS.mount("/x/y", sub)
+
+        outer = VFS.new() |> VFS.mount("/o", inner) |> VFS.mount("/o/x/q", sub)
+
+        lenient = outer |> VFS.walk("/") |> Enum.map(&elem(&1, 0))
+        assert "/o/x/y/g" in lenient and "/o/x/q/g" in lenient
+
+        assert [{:error, %VFS.Error{kind: :eio, mount: "/o"} = err}] =
+                 outer |> VFS.walk("/", strict: true) |> Enum.filter(&match?({:error, _}, &1))
+
+        assert err.path in ["/o/x", "/o/pub"]
+        refute inspect(err) =~ "SECRET"
+        assert {:error, ^err} = VFS.contents(outer)
+        assert {:ok, _, _} = VFS.contents(outer, strict: false)
+      end
+    end
+
+    test "a failed listing above mounts of both a table and the table nested in it yields no path twice" do
+      eacces = {:error, VFS.Error.new(:eacces, path: "/x")}
+      root = VFS.Test.Scripted.new(VFS.Memory.new(%{"/x/f" => "1"}), readdir: %{"/x" => eacces})
+
+      inner =
+        VFS.new()
+        |> VFS.mount("/", root)
+        |> VFS.mount("/x/y", VFS.Memory.new(%{"/g" => "2"}))
+        |> VFS.mount("/x/own", VFS.Memory.new(%{"/i" => "4"}))
+
+      outer =
+        VFS.new() |> VFS.mount("/o", inner) |> VFS.mount("/o/x/y/z", VFS.Memory.new(%{"/h" => "3"}))
+
+      # /o/x cannot be listed. The outer table walks the way to its own
+      # mount (/o/x/y); the inner table's other mount is still found.
+      assert ["/o/x/own/i", "/o/x/y/g", "/o/x/y/z/h"] ==
+               outer |> VFS.walk("/") |> Enum.map(&elem(&1, 0)) |> Enum.sort()
+
+      assert [{:error, %VFS.Error{kind: :eacces, path: "/o/x", mount: "/o"}}] =
+               outer |> VFS.walk("/", strict: true) |> Enum.filter(&match?({:error, _}, &1))
+    end
+
+    test "readdir/2 through a mount table is :eio for such a reason, and its message fits its path" do
+      bad =
+        VFS.Test.Scripted.new(VFS.Memory.new(%{"/x/f" => "1"}),
+          readdir: %{"/x" => {:error, {:boom, "SECRET"}}}
+        )
+
+      fs = VFS.mount(VFS.new(), "/m", bad)
+
+      assert {:error, %VFS.Error{kind: :eio, path: "/m/x", mount: "/m"} = err} =
+               VFS.readdir(fs, "/m/x")
+
+      refute inspect(err) =~ "SECRET"
+      refute Exception.message(err) =~ "at /x"
+
+      assert {:error, ^err} = VFS.contents(fs)
+    end
+
+    test "below a synthetic directory too" do
+      mem = VFS.Memory.new(%{"/x/f" => "1"})
+
+      bad =
+        VFS.Test.Scripted.new(mem,
+          stat: %{"/x" => {:error, :gone}},
+          readdir: %{"/x" => {:error, "secret"}}
+        )
+
+      fs = VFS.new() |> VFS.mount("/", bad) |> VFS.mount("/x/y", VFS.Memory.new())
+
+      assert {:error, %VFS.Error{kind: :eio, path: "/x", mount: "/"} = err} = VFS.contents(fs)
+      refute Exception.message(err) =~ "secret"
+      assert {:ok, %{}, _} = VFS.contents(fs, strict: false)
+    end
+  end
+
+  describe "an empty mount table, wherever it is mounted, is an empty walk" do
+    test "strict or not, at its own root and from above" do
+      nested = VFS.mount(VFS.new(), "/m", VFS.new())
+      twice = VFS.mount(VFS.new(), "/a", nested)
+
+      for {fs, roots} <- [{VFS.new(), ["/"]}, {nested, ["/", "/m"]}, {twice, ["/", "/a", "/a/m"]}],
+          root <- roots,
+          opts <- [[], [strict: true], [strict: true, include_dirs: true]] do
+        assert [] == fs |> VFS.walk(root, opts) |> Enum.to_list()
+      end
+
+      assert {:ok, %{}, _} = VFS.contents(nested)
+      assert {:ok, %{added: %{}, changed: %{}, removed: []}, _} = VFS.diff(nested, twice)
+
+      # stat/2 says the root of an empty table does not exist; the walk
+      # does not report it. This is the one root it does not.
+      assert {:error, %VFS.Error{kind: :enoent}} = VFS.stat(nested, "/m")
+
+      # A path that is not the empty table's root is reported as usual.
+      assert [{:error, %VFS.Error{kind: :enoent, path: "/m/nope"}}] =
+               nested |> VFS.walk("/m/nope", strict: true) |> Enum.to_list()
+    end
+  end
+
+  # `strict: false` is the walk `contents/2` and `diff/3` did before
+  # they were strict: the answers below are wrong, and the caller asked
+  # for them.
+  describe "strict: false — an unlistable directory is skipped, not reported" do
     setup do
       before = VFS.Memory.new(%{"/pub" => "p", "/secret/k" => "old"})
       later = VFS.Memory.new(%{"/pub" => "p", "/secret/k" => "new", "/secret/planted" => "!"})
@@ -2931,10 +3724,12 @@ defmodule VFS.ContractsTest do
 
     test "contents/2 omits the files under it and still succeeds", %{later: later} do
       denied = VFS.Test.DeniedDir.new(later, ["/secret"])
-      assert {:ok, %{"/pub" => "p"} = contents, _} = VFS.contents(denied)
+      assert {:ok, %{"/pub" => "p"} = contents, _} = VFS.contents(denied, strict: false)
       assert map_size(contents) == 1
       # The files are there and readable by name.
       assert {:ok, "new", _} = VFS.read_file(denied, "/secret/k")
+
+      assert {:error, %VFS.Error{kind: :eacces, path: "/secret"}} = VFS.contents(denied)
     end
 
     test "diff/3: denied on the later side, its files read as removed", %{
@@ -2944,18 +3739,55 @@ defmodule VFS.ContractsTest do
       denied = VFS.Test.DeniedDir.new(later, ["/secret"])
 
       assert {:ok, %{added: %{}, changed: %{}, removed: ["/secret/k"]}, _} =
-               VFS.diff(before, denied)
+               VFS.diff(before, denied, strict: false)
+
+      assert {:error, %VFS.Error{kind: :eacces, path: "/secret"}} = VFS.diff(before, denied)
     end
 
     test "diff/3: denied on both sides, a change and an addition are not seen at all", %{
       before: before,
       later: later
     } do
+      sides = {
+        VFS.Test.DeniedDir.new(before, ["/secret"]),
+        VFS.Test.DeniedDir.new(later, ["/secret"])
+      }
+
       assert {:ok, %{added: %{}, changed: %{}, removed: []}, _} =
-               VFS.diff(
-                 VFS.Test.DeniedDir.new(before, ["/secret"]),
-                 VFS.Test.DeniedDir.new(later, ["/secret"])
-               )
+               VFS.diff(elem(sides, 0), elem(sides, 1), strict: false)
+
+      assert {:error, %VFS.Error{kind: :eacces, path: "/secret"}} =
+               VFS.diff(elem(sides, 0), elem(sides, 1))
+    end
+
+    test "walk/3 is lenient unless asked: no error elements by default", %{later: later} do
+      denied = VFS.Test.DeniedDir.new(later, ["/secret"])
+
+      for opts <- [[], [strict: false], [strict: nil]] do
+        assert [{"/pub", %VFS.Stat{}}] = denied |> VFS.walk("/", opts) |> Enum.to_list()
+      end
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # KNOWN LIMITATION (pinned): a native walk that ignores `strict: true`
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # `strict: true` is an option to `walk/3`, and a backend with its own
+  # `walk/3` has to honour it. One that does not is lenient, and nothing
+  # at run time says so: `contents/2` succeeds with a hole in it. The
+  # conformance suite is where such a backend is caught (see "strict:
+  # true reports a root that does not exist").
+  describe "known limitation: a native walk/3 that ignores strict: true is not detected" do
+    test "contents/2 succeeds without the files the native walk left out" do
+      denied =
+        VFS.Test.DeniedDir.new(VFS.Memory.new(%{"/pub" => "p", "/secret/k" => "v"}), ["/secret"])
+
+      lenient = denied |> VFS.Mountable.walk("/", include_dirs: true) |> Enum.to_list()
+      native = VFS.Test.CannedWalk.new(denied, lenient)
+
+      assert {:ok, %{"/pub" => "p"} = contents, _} = VFS.contents(native)
+      assert map_size(contents) == 1
     end
   end
 
@@ -3137,6 +3969,10 @@ defmodule VFS.ContractsTest do
       bind(tuple({good_pair, list_of(good_pair, max_length: 2)}), fn {{k, _} = pair, rest} ->
         member_of([[pair, {k, 1} | rest], [pair | rest] ++ [{k, :infinity}]])
       end),
+      # :strict that is not a boolean (truthiness would guess)
+      bind(list_of(good_pair, max_length: 2), fn good ->
+        map(member_of([nil, 1, 0, "true", :yes, []]), &[{:strict, &1} | good])
+      end),
       # an unknown key (a typo must not read as "unbounded")
       bind(list_of(good_pair, max_length: 2), fn good ->
         map(member_of([:max_byte, :maxbytes, :limit, :max_depth]), &[{&1, 1} | good])
@@ -3146,11 +3982,14 @@ defmodule VFS.ContractsTest do
 
   defp well_formed_bound_opts do
     list_of(
-      tuple({
-        member_of([:max_files, :max_bytes, :max_entries]),
-        one_of([integer(0..10), constant(:infinity)])
-      }),
-      max_length: 3
+      one_of([
+        tuple({
+          member_of([:max_files, :max_bytes, :max_entries]),
+          one_of([integer(0..10), constant(:infinity)])
+        }),
+        tuple({constant(:strict), boolean()})
+      ]),
+      max_length: 4
     )
     |> map(&Enum.uniq_by(&1, fn {key, _} -> key end))
   end
@@ -3166,6 +4005,146 @@ defmodule VFS.ContractsTest do
       VFS.new() |> VFS.mount("/deep", VFS.Test.DirsOnly.new())
     ]
   end
+
+  # A mount table of Memory backends in which some `stat/2` and
+  # `readdir/2` calls fail, at directories and files, at paths with a
+  # mount below them, with kinds the table swallows there (`:enoent`,
+  # `:enotdir`) and kinds it does not; a `stat/2` may also call a
+  # directory a regular file. A third of the tables are mounted inside
+  # another table that has mounts of its own below them.
+  #
+  # Most backends are scripted nothing, so that about half the tables
+  # have nothing unlisted. A failure is only ever scripted at a path the
+  # backend holds, so every backend still names, in its parent's
+  # listing, each path it answers for. One that does not is the pinned
+  # known limitation.
+  defp table_with_failures do
+    inner = flat_table_with_failures(["/", "/a", "/a/sub", "/x/y", "/x/y/z"])
+
+    nested =
+      bind(inner, fn table ->
+        outer =
+          flat_table_with_failures(["/", "/o/x/q", "/o/a/sub/deep", "/o/x/y/z/w", "/elsewhere"])
+
+        map(outer, &VFS.mount(&1, "/o", table))
+      end)
+
+    frequency([{2, inner}, {1, nested}])
+  end
+
+  defp flat_table_with_failures(mountpoints) do
+    kinds = [:enoent, :enotdir, :eacces, :eio, :regular]
+    files = ["/p", "/a/p", "/a/sub/q", "/r/s", "/x/k", "/x/y/k", "/sub/q", "/t/u/v"]
+
+    mount =
+      bind(list_of(member_of(files), max_length: 5), fn files ->
+        held = Enum.uniq(["/" | files] ++ Enum.flat_map(files, &ancestors_of/1))
+        failure = tuple({member_of(held), member_of(kinds)})
+
+        failures =
+          frequency([{5, constant(%{})}, {1, map(list_of(failure, max_length: 2), &Map.new/1)}])
+
+        tuple({member_of(mountpoints), constant(files), failures, failures})
+      end)
+
+    list_of(mount, min_length: 1, max_length: 3)
+    |> map(&Enum.uniq_by(&1, fn {mp, _, _, _} -> mp end))
+    |> map(fn spec ->
+      Enum.reduce(spec, VFS.new(), fn {mp, files, stat, readdir}, vfs ->
+        mem = VFS.Memory.new(Map.new(files, &{&1, "v"}))
+
+        script = fn fails, regular ->
+          Map.new(fails, fn
+            {p, :regular} -> {p, regular.(p)}
+            {p, kind} -> {p, {:error, VFS.Error.new(kind, path: p)}}
+          end)
+        end
+
+        # readdir has no "regular file" answer; :enotdir is its way to say so.
+        not_a_dir = fn p -> {:error, VFS.Error.new(:enotdir, path: p)} end
+
+        scripted =
+          VFS.Test.Scripted.new(mem,
+            stat: script.(stat, fn _ -> :regular end),
+            readdir: script.(readdir, not_a_dir)
+          )
+
+        VFS.mount(vfs, mp, scripted)
+      end)
+    end)
+  end
+
+  # The traversal a caller would write from the table's point lookups:
+  # `{files, errors}` under `path`, stopping at what cannot be listed.
+  defp reference_walk(fs, path) do
+    case reference_stat(fs, path) do
+      {:error, err} ->
+        {[], [err]}
+
+      {:ok, %VFS.Stat{type: :directory}} ->
+        case reference_readdir(fs, path) do
+          {:error, err} ->
+            {[], [err]}
+
+          {:ok, names} ->
+            names
+            |> Enum.map(&reference_walk(fs, VFS.Path.join(path, &1)))
+            |> Enum.reduce({[], []}, fn {f, e}, {files, errors} -> {f ++ files, e ++ errors} end)
+        end
+
+      {:ok, %VFS.Stat{}} ->
+        {[path], []}
+    end
+  end
+
+  defp reference_stat(fs, path) do
+    with {:ok, stat, _fs} <- VFS.Mountable.stat(fs, path), do: {:ok, stat}
+  end
+
+  defp reference_readdir(fs, path) do
+    with {:ok, names, _fs} <- VFS.Mountable.readdir(fs, path), do: {:ok, names}
+  end
+
+  defp drain_calls do
+    receive do
+      {:called, op, path} -> [{op, path} | drain_calls()]
+    after
+      0 -> []
+    end
+  end
+
+  # A Memory seed with directories, and a non-empty choice of them (the
+  # root included) whose `readdir/2` will be refused.
+  defp seed_with_denied_dirs do
+    pool = ["/pub", "/secret/deep/x", "/other/y", "/other/in/z", "/top/a/b"]
+
+    bind(list_of(member_of(pool), max_length: 5), fn paths ->
+      files = Map.new(["/secret/k" | paths], &{&1, "v"})
+      dirs = files |> Map.keys() |> Enum.flat_map(&ancestors_of/1) |> Enum.uniq()
+
+      map(list_of(member_of(["/" | dirs]), min_length: 1, max_length: 3), &{files, Enum.uniq(&1)})
+    end)
+  end
+
+  # A walk never reaches a directory below one it could not list.
+  defp reachable(denied) do
+    Enum.reject(denied, fn dir ->
+      Enum.any?(denied, &(&1 != dir and match?({:ok, _}, VFS.Path.relative_to(dir, &1))))
+    end)
+  end
+
+  defp placement, do: member_of([:bare, {:mount, "/"}, {:mount, "/m"}, {:mount, "/x/y"}, :nested])
+
+  # `{fs, prefix}`: the backend as given, under one mount, or under a
+  # mount table that is itself mounted.
+  defp place(backend, :bare), do: {backend, "/"}
+  defp place(backend, {:mount, mp}), do: {VFS.mount(VFS.new(), mp, backend), mp}
+
+  defp place(backend, :nested) do
+    {VFS.mount(VFS.new(), "/outer", VFS.mount(VFS.new(), "/in", backend)), "/outer/in"}
+  end
+
+  defp at(prefix, path), do: VFS.Path.join(prefix, String.trim_leading(path, "/"))
 
   defp entry_count(fs), do: fs |> VFS.walk("/", include_dirs: true) |> Enum.count()
 

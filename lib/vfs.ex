@@ -897,20 +897,149 @@ defmodule VFS do
   Telemetry: `[:vfs, :walk, :start | :stop]` (terminal — emitted on
   enumeration completion).
 
-  A mount table walks every mount at or below `root` and emits exactly
-  the paths `read_file/2` can reach: an entry another mount covers is
-  dropped, and so is a backend file at a path with a mount below it (a
-  synthetic directory — see the moduledoc), which `stat/2` calls a
-  directory. Synthetic directories themselves are not emitted, even
-  with `include_dirs: true`.
+  Through a mount table the walk emits exactly the paths `read_file/2`
+  can reach: nothing a backend holds under another mount's mountpoint,
+  and no backend file at a path with a mount below it (a synthetic
+  directory — see the moduledoc), which `stat/2` calls a directory.
+  With `include_dirs: true` such a directory is emitted when the
+  backend that covers it holds a directory there, and not when it
+  exists only because of the mounts below. See "Mount tables" below.
+
+  ## Options
+
+    * `:max_depth` — `:infinity` (default) or a non-negative integer.
+    * `:include_dirs` — also emit directories (default `false`).
+    * `:strict` — report what cannot be listed (default `false`).
+
+  ## What cannot be listed
+
+  By default the walk is lenient: a directory whose `readdir/2` fails,
+  and an entry whose `stat/2` fails (the root included), is skipped
+  without a word. The walk yields what could be listed, which is not
+  always what is there.
+
+  With `strict: true` the walk yields `{:error, %VFS.Error{}}` for each
+  of those, where the skipped entries would have been, and carries on.
+  Nothing is raised, so a consumer that wants all or nothing stops at
+  the first error, and one that wants a best-effort listing plus the
+  list of holes collects them. Any value other than `false` and `nil`
+  is strict; if `:strict` is given twice the first one counts, as for
+  any keyword option (`contents/2` and `diff/3` reject a repeated key).
+
+  The error is the one `stat/2` or `readdir/2` of this same impl
+  returns for that path: same `:kind`, `:path` in the caller's view,
+  `:mount` set by a mount table. Two details follow from that:
+
+    * At a path with a mount below it (a synthetic directory), `stat/2`
+      through the table is a directory whatever the backend says, so
+      the walk does not ask the backend's `stat/2` what is there. It
+      lists the path as `readdir/2` through the table does: the
+      backend's names, none on `:enoent` or `:enotdir`, and any other
+      error is reported. This holds for the lenient walk too.
+    * A backend that returns `{:error, reason}` with a reason that is
+      not a `%VFS.Error{}` breaks the protocol; the walk reports `:eio`
+      at that path and does not print the reason.
+
+  When several things cannot be listed, their errors come in walk
+  order, depth-first in `readdir/2` order (through a mount table, the
+  table's `readdir/2`). Rely on the set, not the order.
+
+  ### Matching a strict walk
+
+  The elements are of two shapes. Every element that is not an error is
+  exactly what the lenient walk yields, in the same order. Put the
+  error clause first:
+
+      Enum.reduce_while(VFS.walk(fs, "/", strict: true), {:ok, []}, fn
+        {:error, %VFS.Error{} = err}, _acc -> {:halt, {:error, err}}
+        {path, %VFS.Stat{}}, {:ok, paths} -> {:cont, {:ok, [path | paths]}}
+      end)
+
+  > #### A loose pattern does not fail on an error element {: .warning}
+  >
+  > `{:error, %VFS.Error{}}` is a two-element tuple like `{path, stat}`.
+  > `fn {path, _} -> path end` and `elem(entry, 0)` return the atom
+  > `:error` as if it were a path, `Map.new/1` gains an `:error` key,
+  > and a comprehension filters instead of failing:
+  > `for {path, %VFS.Stat{}} <- walk` **silently drops every error**,
+  > which is the lenient walk again. Match the error explicitly.
+
+  ### Mount tables
+
+  One rule. A directory with a mount below it is listed by the table,
+  with its own `readdir/2`: the names of the backend that covers it
+  (none, if that backend has nothing there) and the way down to each
+  mount. Each name is then walked as a path of its own. A path with no
+  mount below it belongs to one mount, and that backend's `walk/3` is
+  the answer, with the options given here, nested tables included.
+
+  What follows from it:
+
+    * A backend is never asked to walk a path another mount covers,
+      and no path is yielded twice.
+    * If such a directory cannot be listed, that error is the walk's
+      (when strict) and the mounts below it are still walked.
+    * `:max_depth` counts from each mount's root: every mount at or
+      below `root` is walked to that depth.
+    * Cost: for each directory above a mount that the walk reaches, one
+      `readdir/2` to the backend that covers it, and with
+      `include_dirs: true` one `stat/2`. Where the backend holds that
+      directory its own walk would have made the same calls; where it
+      does not, they are in addition. Everything else is each
+      backend's own walk.
+    * The order is depth-first over the table's listings, so the order
+      of a walk across mounts follows `readdir/2`.
+
+  A table with no mounts is an empty walk from its root, strict or not,
+  wherever it is itself mounted: `stat/2` says that root does not
+  exist, and it is the one root a strict walk does not report, because
+  nothing under it went unlisted.
+
+  > #### A lenient walk can run without yielding {: .warning}
+  >
+  > A lenient walk skips a name whose `stat/2` fails. Over a listing
+  > that never ends and whose names all fail, it never yields again;
+  > `Enum.take/2` asking for more than was yielded before that listing
+  > does not return. A table lists a directory above a mount even when
+  > its backend cannot `stat` it, so this includes such a backend at
+  > `/`. The mounts below are walked first when the listing is a
+  > stream, and a strict walk yields an error for every name.
+
+  ### A backend with its own `walk/3`
+
+  It has to honour `:strict` itself. One that ignores it stays lenient,
+  and nothing at run time says so. The conformance suite in this
+  repository's tests fails such a backend.
+
+  Mounted in a table with another mount inside it, such a backend has
+  the directories above that mount listed by its `readdir/2`, and its
+  `walk/3` is called once for each entry of those directories instead
+  of once for the whole mount. Its `walk/3` and `readdir/2` have to
+  agree on what a directory holds.
+
+  ## Telemetry
+
+  `[:vfs, :walk, :start | :stop]`. `:stop` is emitted when enumeration
+  ends and measures `%{duration, entries}`; `entries` counts the
+  `{path, stat}` elements, not the errors of a strict walk.
 
   ## Examples
 
       iex> fs = VFS.new() |> VFS.mount("/", VFS.Memory.new(%{"/a" => "1", "/b/c" => "2"}))
       iex> fs |> VFS.walk("/", []) |> Enum.map(&elem(&1, 0)) |> Enum.sort()
       ["/a", "/b/c"]
+
+  A strict walk of a path that is not there:
+
+      iex> fs = VFS.new() |> VFS.mount("/", VFS.Memory.new(%{"/a" => "1"}))
+      iex> [{:error, err}] = fs |> VFS.walk("/nope", strict: true) |> Enum.to_list()
+      iex> {err.kind, err.path, err.mount}
+      {:enoent, "/nope", "/"}
+      iex> fs |> VFS.walk("/nope") |> Enum.to_list()
+      []
   """
-  @spec walk(Mountable.t(), String.t(), keyword) :: Enumerable.t({String.t(), VFS.Stat.t()})
+  @spec walk(Mountable.t(), String.t(), keyword) ::
+          Enumerable.t({String.t(), VFS.Stat.t()} | {:error, Error.t()})
   def walk(impl, root, opts \\ []) do
     meta = %{root: root, impl: impl_module(impl), opts: opts}
     inner = Mountable.walk(impl, root, opts)
@@ -928,27 +1057,49 @@ defmodule VFS do
   The state is threaded back like every other read: the returned impl
   carries whatever caches the reads filled.
 
-  > #### Only what `walk/3` can list {: .warning}
+  ## Complete, or an error
+
+  The tree is walked with `walk/3`'s `strict: true`. A directory whose
+  `readdir/2` fails, or an entry whose `stat/2` fails, fails the call
+  with that error, `:path` naming the directory or entry. When several
+  fail, the error is the first the walk meets; which one that is
+  follows walk order and is not specified.
+
+  A map that comes back is complete with respect to what the backends
+  report: it holds every regular file that `stat/2` and `readdir/2`
+  lead to from `/`, each directory being named by the listing of the
+  one above it. It cannot hold a file that the backend's listings never
+  lead to, even if `read_file/2` can read it by name (a backend whose
+  `readdir/2` of a directory says `:enoent`, or leaves a name out,
+  while reads under it work).
+
+  > #### `strict: false` {: .warning}
   >
-  > The result covers the files `walk/3` yields, and the default `walk/3`
-  > skips a directory whose `readdir/2` fails, without an error. The
-  > files under such a directory are **absent from the result and the
-  > call still succeeds**. A failing `stat/2` is swallowed the same way:
-  > a file whose `stat/2` fails is absent too. A complete-looking map is
-  > not proof that every directory was listable.
+  > With `strict: false` the walk is lenient: what cannot be listed is
+  > skipped, the files under it are **absent from the result, and the
+  > call still succeeds**. A complete-looking map is then not proof that
+  > every directory was listable.
+
+  > #### A backend with its own `walk/3` {: .info}
+  >
+  > Strictness is the walk's. A backend that implements `walk/3` itself
+  > and ignores `:strict` is lenient whatever is asked here, and the
+  > call cannot tell. `VFS.Skeleton`'s default walk, `VFS.Memory` and
+  > mount tables of them are strict.
 
   ## Options
 
   It reads everything into memory, so bound it when the backend may be
-  large (a database, an object store) or unbounded. Each option is a
-  non-negative integer or `:infinity` (the default):
+  large (a database, an object store) or unbounded. `:strict` is a
+  boolean (default `true`, see above). Each bound is a non-negative
+  integer or `:infinity` (the default):
 
     * `:max_entries` — the most entries `walk/3` may yield, files and
       directories alike. It counts what the walk yields: a backend with
       its own `walk/3` that does not honour `include_dirs: true` has
-      only its files counted, and a mount table whose root is not itself
-      mounted does not yield the synthetic directories above its mounts
-      (`/` included).
+      only its files counted, and a mount table does not yield a
+      directory that exists only because of the mounts below it (`/`
+      included, when nothing is mounted there).
     * `:max_files` — the most regular files in the result.
     * `:max_bytes` — the most bytes to read in total.
 
@@ -956,9 +1107,9 @@ defmodule VFS do
   `:max_bytes` but every time against `:max_entries`, so a listing that
   repeats one name forever is stopped only by `:max_entries`.
 
-  Anything else — a negative or non-integer value, an unknown key, a key
-  given twice, options that are not a keyword list — is
-  `{:error, %VFS.Error{kind: :einval, path: nil}}`.
+  Anything else — a negative or non-integer bound, a `:strict` that is
+  not a boolean, an unknown key, a key given twice, options that are not
+  a keyword list — is `{:error, %VFS.Error{kind: :einval, path: nil}}`.
 
   ### Which bound guarantees termination
 
@@ -975,14 +1126,18 @@ defmodule VFS do
 
   No bound can stop a backend that never produces anything to count.
   The known causes are an unbounded listing whose entries are all
-  dropped before they are yielded (shadowed by another mount, or with a
-  `stat/2` that fails), and a file stream that yields empty chunks
-  forever. `walk/3 |> Enum.take/2` hangs on the first of these too.
+  skipped before they are yielded (with `strict: false`, names whose
+  `stat/2` fails; see `walk/3`), and a file stream that yields empty
+  chunks forever. `walk/3 |> Enum.take/2` hangs on the first of these
+  too. With the default `strict: true` the first such name ends the
+  call with its error.
 
   ## Errors
 
   All or nothing: there are no partial results.
 
+    * A directory that cannot be listed, or an entry whose `stat/2`
+      fails, fails the call with that error (unless `strict: false`).
     * A bound that is passed fails the call with
       `%VFS.Error{kind: :einval}` whose `:path` is the entry that crossed
       it and whose message names the option. A malformed option is also
@@ -1052,17 +1207,32 @@ defmodule VFS do
   Both impls are threaded back, as a pair in the usual last position,
   carrying whatever caches the reads filled.
 
-  > #### Only what `walk/3` can list {: .warning}
+  ## Complete, or an error
+
+  Both sides are walked with `walk/3`'s `strict: true`, as in
+  `contents/2`. A directory whose `readdir/2` fails, or an entry whose
+  `stat/2` fails, on either side, fails the call with that error,
+  `:path` naming the directory or entry. `before` is listed first, so
+  its error wins over one in `later`; within a side it is the first the
+  walk meets, which is not specified. The error does not say which side
+  it came from.
+
+  A diff that comes back compares every regular file of both sides that
+  the backends' `stat/2` and `readdir/2` lead to (see `contents/2` for
+  what that leaves out), and an empty one means none of those changed.
+
+  > #### `strict: false` {: .warning}
   >
-  > Each side is the set of files `walk/3` yields, and the default
-  > `walk/3` skips a directory whose `readdir/2` fails, without an
-  > error. A directory that cannot be listed is **absent from that
-  > side**: if it is unlistable only in `later`, its files are reported
-  > as `removed`; only in `before`, as `added`; in both, changes under
-  > it are **not reported at all**. A failing `stat/2` is swallowed the
-  > same way, so a file whose `stat/2` fails in `later` is reported as
-  > `removed`. An empty diff is not proof that nothing changed under a
-  > directory you cannot list.
+  > With `strict: false` both walks are lenient, and a directory that
+  > cannot be listed is **absent from that side**: if it is unlistable
+  > only in `later`, its files are reported as `removed`; only in
+  > `before`, as `added`; in both, changes under it are **not reported
+  > at all**. A file whose `stat/2` fails in `later` is reported as
+  > `removed`. An empty diff is then not proof that nothing changed
+  > under a directory you cannot list.
+
+  As in `contents/2`, a backend with its own `walk/3` that ignores
+  `:strict` is lenient whatever is asked here.
 
   ## Bounds
 
@@ -1075,11 +1245,12 @@ defmodule VFS do
   stream never ends; `:max_bytes` does, once the file produces bytes.
 
   As in `contents/2`, no bound can stop a backend that never produces
-  anything to count: an unbounded listing whose entries are all dropped
-  before they are yielded (shadowed by another mount, or with a `stat/2`
-  that fails), or a file stream that yields empty chunks forever.
+  anything to count: with `strict: false`, an unbounded listing of
+  names whose `stat/2` fails, or a file stream that yields empty
+  chunks forever.
 
-  The options are those of `contents/2`, validated the same way, each a
+  The options are those of `contents/2`, validated the same way:
+  `:strict`, a boolean (default `true`), and the bounds, each a
   non-negative integer or `:infinity` (the default):
 
     * `:max_entries` — the most entries `walk/3` may yield on *either*
@@ -1113,9 +1284,11 @@ defmodule VFS do
 
   ## Errors
 
-  As `contents/2`: a bound that is passed is `:einval` with the `:path`
-  that crossed it (a malformed option is `:einval` with `path: nil`), an
-  error reading any file on either side fails the call, and there are no
+  As `contents/2`: a directory that cannot be listed or an entry whose
+  `stat/2` fails, on either side, fails the call with that error (unless
+  `strict: false`); a bound that is passed is `:einval` with the `:path`
+  that crossed it (a malformed option is `:einval` with `path: nil`); an
+  error reading any file on either side fails the call; and there are no
   partial results.
 
   ## Telemetry
@@ -1269,17 +1442,23 @@ defmodule VFS do
 
   @bound_keys [:max_entries, :max_files, :max_bytes]
 
-  @spec bounds(term) :: {:ok, %{required(atom) => bound()}} | {:error, Error.t()}
+  @spec bounds(term) ::
+          {:ok, %{max_entries: bound(), max_files: bound(), max_bytes: bound(), strict: boolean}}
+          | {:error, Error.t()}
   defp bounds(opts) do
     # Every pair is checked and no key may repeat: an unknown key is most
     # likely a typo'd bound, and a repeated one has two answers. Reading
     # either as "the caller meant unbounded" is the silent wrong answer.
+    # `:strict` is a boolean and nothing else for the same reason:
+    # `strict: nil` read as "lenient" turns the errors off unasked.
     if Keyword.keyword?(opts) and Enum.all?(opts, &bound?/1) and unique_keys?(opts) do
-      {:ok, Map.new(@bound_keys, &{&1, Keyword.get(opts, &1, :infinity)})}
+      bounds = Map.new(@bound_keys, &{&1, Keyword.get(opts, &1, :infinity)})
+      {:ok, Map.put(bounds, :strict, Keyword.get(opts, :strict, true))}
     else
       message =
-        "options must be a keyword list of :max_entries, :max_files, :max_bytes, each given " <>
-          "once as a non-negative integer (:infinity for no limit); got: #{inspect(opts)}"
+        "options must be a keyword list of :max_entries, :max_files, :max_bytes (each a " <>
+          "non-negative integer, or :infinity for no limit) and :strict (a boolean), each " <>
+          "given once; got: #{inspect(opts)}"
 
       {:error, Error.new(:einval, message: message)}
     end
@@ -1287,6 +1466,7 @@ defmodule VFS do
 
   defp bound?({key, :infinity}) when key in @bound_keys, do: true
   defp bound?({key, n}) when key in @bound_keys, do: is_integer(n) and n >= 0
+  defp bound?({:strict, strict?}), do: is_boolean(strict?)
   defp bound?(_), do: false
 
   defp unique_keys?(opts) do
@@ -1306,21 +1486,28 @@ defmodule VFS do
   # walk that only ever meets directories yields nothing otherwise, and
   # no bound would see it. Calls the protocol, not `walk/3`, so the
   # composition emits only its own telemetry span.
-  defp entries(impl), do: Mountable.walk(impl, "/", include_dirs: true)
+  #
+  # A strict walk yields `{:error, %VFS.Error{}}` for what it could not
+  # list; the first one fails the whole call.
+  defp entries(impl, strict?), do: Mountable.walk(impl, "/", include_dirs: true, strict: strict?)
 
   # Reads are interleaved with the walk, not run after it, so
   # `:max_bytes` fires on the first file that crosses it instead of
   # after the whole tree is listed.
   defp read_all(impl, bounds) do
     impl
-    |> entries()
-    |> Enum.reduce_while({:ok, %{}, 0, 0, impl}, fn {path, stat}, {:ok, files, bytes, seen, acc} ->
-      with :ok <- within(seen + 1, bounds.max_entries, :max_entries, path),
-           {:ok, files, bytes, acc} <- read_entry(stat, path, files, bytes, acc, bounds) do
-        {:cont, {:ok, files, bytes, seen + 1, acc}}
-      else
-        {:error, %Error{}} = error -> {:halt, error}
-      end
+    |> entries(bounds.strict)
+    |> Enum.reduce_while({:ok, %{}, 0, 0, impl}, fn
+      {:error, %Error{}} = unlisted, _acc ->
+        {:halt, unlisted}
+
+      {path, stat}, {:ok, files, bytes, seen, acc} ->
+        with :ok <- within(seen + 1, bounds.max_entries, :max_entries, path),
+             {:ok, files, bytes, acc} <- read_entry(stat, path, files, bytes, acc, bounds) do
+          {:cont, {:ok, files, bytes, seen + 1, acc}}
+        else
+          {:error, %Error{}} = error -> {:halt, error}
+        end
     end)
   end
 
@@ -1338,14 +1525,18 @@ defmodule VFS do
 
   defp list_files(impl, bounds) do
     impl
-    |> entries()
-    |> Enum.reduce_while({:ok, %{}, 0}, fn {path, stat}, {:ok, stats, seen} ->
-      with :ok <- within(seen + 1, bounds.max_entries, :max_entries, path),
-           {:ok, stats} <- list_entry(stat, path, stats, bounds.max_files) do
-        {:cont, {:ok, stats, seen + 1}}
-      else
-        {:error, %Error{}} = error -> {:halt, error}
-      end
+    |> entries(bounds.strict)
+    |> Enum.reduce_while({:ok, %{}, 0}, fn
+      {:error, %Error{}} = unlisted, _acc ->
+        {:halt, unlisted}
+
+      {path, stat}, {:ok, stats, seen} ->
+        with :ok <- within(seen + 1, bounds.max_entries, :max_entries, path),
+             {:ok, stats} <- list_entry(stat, path, stats, bounds.max_files) do
+          {:cont, {:ok, stats, seen + 1}}
+        else
+          {:error, %Error{}} = error -> {:halt, error}
+        end
     end)
   end
 
@@ -1465,7 +1656,11 @@ defmodule VFS do
 
         {0, System.monotonic_time()}
       end,
-      fn item, {count, start_time} -> {[item], {count + 1, start_time}} end,
+      # What a strict walk could not list is not an entry.
+      fn
+        {:error, %Error{}} = unlisted, state -> {[unlisted], state}
+        item, {count, start_time} -> {[item], {count + 1, start_time}}
+      end,
       fn {count, start_time} ->
         duration = System.monotonic_time() - start_time
 
@@ -1593,24 +1788,6 @@ defmodule VFS do
   @spec __ensure_trailing_slash__(VPath.t()) :: String.t()
   def __ensure_trailing_slash__("/"), do: "/"
   def __ensure_trailing_slash__(p), do: p <> "/"
-
-  @doc false
-  @spec __relate_mount__(VPath.t(), VPath.t()) ::
-          :include | :unrelated | {:descend, VPath.t()}
-  def __relate_mount__(root, mp) do
-    cond do
-      root == mp -> :include
-      String.starts_with?(mp, __ensure_trailing_slash__(root)) -> :include
-      String.starts_with?(root, __ensure_trailing_slash__(mp)) -> __descend__(root, mp)
-      true -> :unrelated
-    end
-  end
-
-  @spec __descend__(VPath.t(), VPath.t()) :: {:descend, VPath.t()}
-  defp __descend__(root, mp) do
-    {:ok, sub} = VPath.relative_to(root, mp)
-    {:descend, sub}
-  end
 end
 
 defimpl VFS.Mountable, for: VFS do
@@ -1659,11 +1836,11 @@ defimpl VFS.Mountable, for: VFS do
             stat = if VFS.__synthetic_dir__(vfs, p), do: synthetic_dir_stat(), else: stat
             {:ok, stat, VFS.__put_mount__(vfs, mp, new_backend)}
 
-          {:error, %Error{} = err} ->
+          {:error, reason} ->
             if VFS.__synthetic_dir__(vfs, p) do
               {:ok, synthetic_dir_stat(), vfs}
             else
-              {:error, err |> Error.put_path(p) |> Error.put_mount(mp)}
+              {:error, backend_error(reason, p, mp)}
             end
         end
 
@@ -1691,8 +1868,8 @@ defimpl VFS.Mountable, for: VFS do
           {:error, %Error{kind: kind}} when kind in [:enoent, :enotdir] and synthetic != [] ->
             {:ok, Enum.sort(synthetic), vfs}
 
-          {:error, %Error{} = err} ->
-            {:error, err |> Error.put_path(p) |> Error.put_mount(mp)}
+          {:error, reason} ->
+            {:error, backend_error(reason, p, mp)}
         end
 
       :no_mount ->
@@ -1723,19 +1900,19 @@ defimpl VFS.Mountable, for: VFS do
     end
   end
 
+  # One rule. A directory with a mount below it is listed by the table
+  # itself, with its own `readdir/2`, whatever the backend's `stat/2` or
+  # `walk/3` would say of that path; anything else belongs wholly to one
+  # mount, and that backend walks it. See `above_a_mount/4`.
   def walk(%VFS{} = vfs, root, opts) do
-    p = VFS.Path.normalize(root)
+    max_depth = Keyword.get(opts, :max_depth, :infinity)
 
-    inner_streams =
-      Enum.flat_map(vfs.mounts, fn {mp, backend} ->
-        case VFS.__relate_mount__(p, mp) do
-          :include -> [walk_and_prefix(vfs, backend, "/", mp, opts)]
-          {:descend, sub} -> [walk_and_prefix(vfs, backend, sub, mp, opts)]
-          :unrelated -> []
-        end
-      end)
-
-    Stream.concat(inner_streams)
+    walk_at(vfs, VFS.Path.normalize(root), max_depth, %{
+      opts: opts,
+      max_depth: max_depth,
+      include_dirs: Keyword.get(opts, :include_dirs, false),
+      strict?: VFS.Default.strict?(opts)
+    })
   end
 
   def materialize(%VFS{} = vfs, opts) do
@@ -1841,40 +2018,142 @@ defimpl VFS.Mountable, for: VFS do
   end
 
   defp merge_entries(real, synthetic) do
-    Stream.concat(Enum.sort(synthetic), real)
+    Stream.concat(Enum.sort(synthetic), Stream.reject(real, &(&1 in synthetic)))
   end
 
-  # Walk a single mount and prefix its emissions with the mountpoint,
-  # then drop any emission that the mount-table's longest-prefix routing
-  # would route to a *different* mount. This is the shadowing filter:
-  # if `/` is mounted with `/a/old` and `/a` is mounted separately,
-  # `/a/old` is emitted by the root mount but unreachable via point
-  # lookup (read_file routes to the `/a` mount, which doesn't have
-  # "old"). Walk must respect that — the namespace seen by walk has to
-  # equal the namespace seen by read_file.
-  defp walk_and_prefix(vfs, backend, sub, mp, opts) do
-    backend
-    |> VFS.Mountable.walk(sub, opts)
-    |> Stream.flat_map(fn {sub_path, stat} ->
-      full = VFS.Path.join(mp, VFS.__strip_leading__(sub_path))
+  # No mount is at, above or below the root, so `stat/2` of it is
+  # `:enoent` and a strict walk says so. The root of a table with no
+  # mounts is the exception: an empty table is an empty namespace, and
+  # walking all of it leaves nothing unlisted. That holds wherever the
+  # empty table is itself mounted, since the table above it walks it
+  # from this root.
+  defp nothing_mounted(p, true) when p != "/", do: [{:error, Error.new(:enoent, path: p)}]
+  defp nothing_mounted(_p, _strict?), do: []
 
+  # `left` is how many more levels `:max_depth` allows below `full`.
+  defp walk_at(vfs, full, left, ctx) do
+    if VFS.__synthetic_dir__(vfs, full) do
+      above_a_mount(vfs, full, left, ctx)
+    else
       case VFS.__resolve__(vfs, full) do
-        {:ok, ^mp, _resolved_sub, _backend} ->
-          if shadowed_by_synthetic_dir?(vfs, full, stat), do: [], else: [{full, stat}]
-
-        # Resolves to a different mount → shadowed; drop.
-        # Resolves to :no_mount can't happen here since `mp` covers it.
-        _ ->
-          []
+        {:ok, mp, sub, backend} -> within_mount(backend, sub, mp, left, ctx)
+        :no_mount -> nothing_mounted(full, ctx.strict?)
       end
+    end
+  end
+
+  # No mount is below `sub`, so everything under it is this backend's
+  # and its walk is the answer; only the paths are put back in the
+  # caller's view. An error that names no path (a backend's own walk may
+  # yield one) has nothing to remap.
+  defp within_mount(backend, sub, mp, left, ctx) do
+    backend
+    |> VFS.Mountable.walk(sub, [{:max_depth, left} | ctx.opts])
+    |> Stream.map(fn
+      {:error, %Error{path: nil} = err} ->
+        {:error, Error.put_mount(err, mp)}
+
+      {:error, %Error{path: path} = err} ->
+        {:error, err |> Error.put_path(in_table(mp, path)) |> Error.put_mount(mp)}
+
+      {path, stat} ->
+        {in_table(mp, path), stat}
     end)
   end
 
-  # A non-directory entry at a path with mounts below it (a backend file
-  # at `/x` under a mount at `/x/y`) is the other shadowing case: stat
-  # and stream_read call `/x` a directory, so walk must not list a file.
-  defp shadowed_by_synthetic_dir?(_vfs, _full, %Stat{type: :directory}), do: false
-  defp shadowed_by_synthetic_dir?(vfs, full, _stat), do: VFS.__synthetic_dir__(vfs, full)
+  defp in_table(mp, path), do: VFS.Path.join(mp, VFS.__strip_leading__(path))
+
+  # `full` has a mount below it. Through the table it is a directory
+  # whatever the backend that covers it says (see `stat/2`), and what is
+  # in it is what the table's `readdir/2` lists: the backend's names,
+  # none if the backend has nothing there (`:enoent` / `:enotdir`), plus
+  # the way down to each mount. So the walk asks `readdir/2`, and never
+  # the backend's `stat/2` or `walk/3`, what is here. Each name is then
+  # a path of its own: another directory above a mount, or a subtree one
+  # backend holds.
+  #
+  # `:max_depth` counts from each mount's root, as it did when every
+  # mount was walked separately: a mountpoint starts again from the
+  # caller's limit, and below the limit only the way to the mounts is
+  # followed (`:past`), with nothing listed or yielded on that way.
+  defp above_a_mount(vfs, full, left, ctx) do
+    to_mounts = Enum.sort(VFS.__synthetic_children__(vfs, full))
+
+    {unlisted, names} =
+      if listable?(left) do
+        case readdir(vfs, full) do
+          {:ok, names, _vfs} -> {[], names}
+          {:error, %Error{} = err} -> {unlisted(vfs, full, err, to_mounts, left, ctx), to_mounts}
+        end
+      else
+        {[], to_mounts}
+      end
+
+    children =
+      Stream.flat_map(names, fn name ->
+        child = VFS.Path.join(full, name)
+        left = if List.keymember?(vfs.mounts, child, 0), do: ctx.max_depth, else: below(left)
+        walk_at(vfs, child, left, ctx)
+      end)
+
+    Stream.concat([held_directory(vfs, full, left, ctx), unlisted, children])
+  end
+
+  # The listing of `full` failed, so the walk reports it (when strict)
+  # and has no names to go by. The mounts below are still walked: they
+  # are reachable by name. So is whatever the covering backend's own
+  # walk still yields from here, which for a nested table is its
+  # mounts below this path; a lenient walk has always yielded those.
+  # Kept apart from the mounts this table walks itself, so that no path
+  # comes twice. (`readdir/2` only fails where a mount covers the path.)
+  defp unlisted(vfs, full, %Error{} = err, to_mounts, left, ctx) do
+    {:ok, mp, sub, backend} = VFS.__resolve__(vfs, full)
+    walked_here = Enum.map(to_mounts, &VFS.__ensure_trailing_slash__(VFS.Path.join(full, &1)))
+
+    beyond =
+      backend
+      |> within_mount(sub, mp, left, ctx)
+      |> Stream.filter(fn
+        # Its errors are of this same listing, already reported.
+        {:error, %Error{}} -> false
+        {path, _stat} -> path != full and not String.starts_with?(path <> "/", walked_here)
+      end)
+
+    Stream.concat(reported(err, ctx.strict?), beyond)
+  end
+
+  # The directory is yielded when the backend that covers it holds a
+  # directory there; one that exists only because of the mounts below is
+  # not (see `VFS.walk/3`).
+  defp held_directory(vfs, full, left, %{include_dirs: true}) when left != :past do
+    with {:ok, _mp, sub, backend} <- VFS.__resolve__(vfs, full),
+         {:ok, %Stat{type: :directory} = stat, _backend} <- VFS.Mountable.stat(backend, sub) do
+      [{full, stat}]
+    else
+      _not_a_held_directory -> []
+    end
+  end
+
+  defp held_directory(_vfs, _full, _left, _ctx), do: []
+
+  defp listable?(:infinity), do: true
+  defp listable?(:past), do: false
+  defp listable?(left) when is_integer(left), do: left > 0
+
+  defp below(:infinity), do: :infinity
+  defp below(left) when is_integer(left) and left > 0, do: left - 1
+  defp below(_at_or_past_the_limit), do: :past
+
+  defp reported(%Error{} = err, true), do: [{:error, err}]
+  defp reported(%Error{}, false), do: []
+
+  # What `stat/2` and `readdir/2` return for a backend's error. A reason
+  # that is not a `%VFS.Error{}` breaks the protocol; a walk through a
+  # table is built on these two, so they answer `:eio` rather than fail
+  # to match, and do not print the backend's term.
+  defp backend_error(reason, p, mp) do
+    reason |> VFS.Default.__walk_error__(p) |> Error.put_mount(mp)
+  end
 
   # Routing for the ops that treat a path as a file or mutate it. A
   # synthetic directory is answered by the mount table itself and never

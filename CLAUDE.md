@@ -27,6 +27,20 @@ Lazy backends (e.g. an exgit-backed mount that fetches blobs on demand) populate
 
 The one exception is `walk/3`, which returns a bare `Enumerable.t()` — cache state populated *during* enumeration does not escape (see SPEC §"The cache-eviction caveat"). For agent loops that re-touch the same files after a walk, call `materialize/2` first.
 
+## `walk/3` is lenient unless `strict: true`
+
+By default `walk/3` skips a directory whose `readdir/2` fails and an entry whose `stat/2` fails, silently. With `strict: true` it yields `{:error, %VFS.Error{}}` in their place (path in the caller's view, mount attached by the dispatcher) and carries on — a **tagged element, never a raise**, so the mount table remaps it with a plain `Stream.flat_map` and nothing needs `try/rescue`. Code that consumes a strict walk matches both element shapes.
+
+- `VFS.contents/2` and `VFS.diff/3` walk strictly by default: an unlistable directory fails the call. `strict: false` is the opt-out.
+- A backend with its own `walk/3` **must honour `:strict`** (read it with `VFS.Default.strict?/1`). One that ignores it is silently lenient; the conformance suite is what catches it, not anything at run time (pinned as a known limitation in `contracts_test.exs`).
+- The mount-table defimpl follows one rule: **a directory with a mount below it is listed by the table, with its own `readdir/2`**, whatever the covering backend's `stat/2` or `walk/3` says of that path (the backend's names; `:enoent`/`:enotdir` means none; plus the way down to each mount). Each name is then a path of its own. A path with no mount below it belongs wholly to one mount, and that backend's `walk/3` is the answer, called with the caller's options and its paths put back in the caller's view. There is no shadowing filter: a backend is never asked to walk a path another mount covers. If the listing of such a directory fails, the error is the walk's (when strict), the mounts below are still walked, and so is whatever the covering backend's own lenient walk yields outside them (a nested table's mounts). The invariant, pinned as a property over random tables, nested ones included: every error a walk through a table yields is the error `VFS.stat/2` or `VFS.readdir/2` returns for that path, and no path is yielded twice.
+- What it costs, pinned with a spy: for each directory above a mount that the walk reaches, one `readdir/2` to the backend covering it, and with `include_dirs: true` one `stat/2`. Where the backend holds that directory these are calls its own walk would have made (without `:include_dirs` the table makes one `stat/2` fewer); where it does not, they are extra: one listing per such directory, from `/` or from any root. Everything else is the bare walk of each backend. A backend with a native `walk/3` and a mount inside it is walked once per entry of those directories, not once in all.
+- `:max_depth` counts from each mount's root, as before: a mountpoint starts again from the caller's limit.
+- A table with no mounts is an empty walk from its root, strict or not, wherever it is mounted, although `stat/2` of that root is `:enoent`.
+- A backend's `stat/2` or `readdir/2` reason that is not a `%VFS.Error{}` is `:eio` at that path, in a strict walk and from the table's own `stat/2` and `readdir/2` (which used to raise `CaseClauseError`), so a walk through nested tables is total. The message names no path and never prints the reason.
+- Known limitation, tagged: a lenient walk over an unbounded listing of names that cannot be `stat`'ed never yields (strict, each is an error element; the mounts below come first either way).
+- "Complete" means with respect to what the backends' `stat/2`/`readdir/2` report. A file no listing leads to is a `@tag :known_limitation` test.
+
 ## Path contract
 
 All paths reaching a backend impl are:
@@ -102,7 +116,7 @@ Things that are explicitly **not** protocol ops:
 - `chmod` — no real consumer yet. Memory tracks modes internally if needed; lift to a separate `VFS.Permissioned` protocol if a future backend cares.
 - An `append: true` option on `write_file/4`, or an `:append` capability — rejected (PR #9). A backend ignores options it does not know, so an append sent as an option to a backend that did not implement it replaces the file. That is why `append_file/3` is a callback and takes no options.
 - `hash` — deferred to an optional secondary protocol if patterns recur.
-- `contents`, `diff` — **not protocol ops, but shipped as `VFS` helpers** (`VFS.contents/2`, `VFS.diff/3`): compositions of `walk/3` + `stat` sizes + `stream_read/3`, bounded by `:max_entries` / `:max_files` / `:max_bytes`. Only `:max_entries` bounds the traversal itself (it counts directories too); `:max_files` and `:max_bytes` count what is read. Both cover only what `walk/3` can list — a directory whose `readdir` fails is silently absent (pinned as a known limitation in `contracts_test.exs`). A backend-native diff (git tree diff, checksum pushdown) is still deferred to an optional secondary protocol if a real backend needs it.
+- `contents`, `diff` — **not protocol ops, but shipped as `VFS` helpers** (`VFS.contents/2`, `VFS.diff/3`): compositions of `walk/3` + `stat` sizes + `stream_read/3`, bounded by `:max_entries` / `:max_files` / `:max_bytes`. Only `:max_entries` bounds the traversal itself (it counts directories too); `:max_files` and `:max_bytes` count what is read. Both walk with `strict: true` by default, so a directory whose `readdir` fails (or an entry whose `stat` fails) fails the call with that error; `strict: false` gives the lenient walk, where such a directory is silently absent. A backend-native diff (git tree diff, checksum pushdown) is still deferred to an optional secondary protocol if a real backend needs it.
 - `%VFS.Match{}` or any op-specific result struct — plain tuples in consumer code; named types are a consumer-side concern.
 
 Backend-specific perf optimizations (e.g. an exgit pack-internal scanner) live in the backend module, **not** the core protocol. The protocol provides correctness and portability; the backend module provides peak perf when a caller can commit to a specific backend. This is the "escape hatch" pattern; it is not a leak.
@@ -128,7 +142,7 @@ VFS is a hot-path dep in agent loops. Observability is non-optional. Every publi
 | `[:vfs, :rename, _]` | `%{from, to, impl}` | `%{duration}` |
 | `[:vfs, :mkdir, _]` | `%{path, impl, opts}` | `%{duration}` |
 | `[:vfs, :rm, _]` | `%{path, impl, opts}` | `%{duration}` |
-| `[:vfs, :walk, _]` | `%{root, impl, opts}` | `%{duration, entries}` (terminal — emitted on enumeration end) |
+| `[:vfs, :walk, _]` | `%{root, impl, opts}` | `%{duration, entries}` (terminal — emitted on enumeration end; `entries` does not count a strict walk's error elements) |
 | `[:vfs, :materialize, _]` | `%{impl}` | `%{duration}` |
 | `[:vfs, :contents, _]` | `%{impl, opts}` | `%{duration, files, bytes}` (counts are 0 on error) |
 | `[:vfs, :diff, _]` | `%{impl, before_impl, opts}` (`impl` is the `later` side) | `%{duration, added, changed, removed, bytes}` (`bytes` = bytes read; counts are 0 on error) |
