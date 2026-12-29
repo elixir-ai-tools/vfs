@@ -47,6 +47,7 @@ defmodule VFS do
       iex> {:ok, _} = VFS.mkdir(fs, "/x", parents: true)
       iex> {:error, %VFS.Error{kind: :eisdir}} = VFS.rm(fs, "/x")
       iex> {:error, %VFS.Error{kind: :exdev}} = VFS.rm(fs, "/x", recursive: true)
+      iex> {:error, %VFS.Error{kind: :eisdir}} = VFS.rename(fs, "/x", "/z")
       iex> :ok
       :ok
 
@@ -305,7 +306,21 @@ defmodule VFS do
       the outermost mountpoint that owns `to`, or `nil` when none does.
     * Renaming a file onto itself leaves it in place.
     * Directories are not moved: a directory at `from` or at `to` is
-      `:eisdir`.
+      `:eisdir`. That includes a mountpoint and, in a mount table, a path
+      with a mount below it (see "Synthetic directories" in the
+      moduledoc): with a mount at `/x/y`, `/x` is a directory to
+      `rename/3` whether or not a root mount exists, and a backend file
+      shadowed at `/x` can be renamed only after `umount/2`.
+    * `:eisdir` wins over `:exdev`. A rename that is across mounts *and*
+      has a directory at either end is `:eisdir`, so the answer for a
+      directory does not depend on how the mounts are laid out.
+    * The source is looked at first: a missing `from` is `:enoent` and a
+      directory at `from` is `:eisdir`, whatever `to` is.
+    * A *child* of a synthetic directory is an ordinary path, owned by
+      whichever mount routes it. With mounts at `/` and `/x/y`,
+      `rename(fs, "/a", "/x/new")` is a move within the root mount, and
+      from `/x/y/k` it is `:exdev`. With no root mount, no mount owns
+      `/x/new`, so it is `:exdev` as a target and `:enoent` as a source.
     * The moved file's `mtime` is the time of the move.
 
   ## What "the same mount" can see
@@ -345,6 +360,14 @@ defmodule VFS do
 
       iex> fs = VFS.new() |> VFS.mount("/", VFS.Memory.new(%{"/a" => "x"})) |> VFS.mount("/tmp", VFS.Memory.new())
       iex> {:error, %VFS.Error{kind: :exdev}} = VFS.rename(fs, "/a", "/tmp/a")
+      iex> {:error, %VFS.Error{kind: :eisdir}} = VFS.rename(fs, "/a", "/tmp")
+      iex> :ok
+      :ok
+
+      iex> fs = VFS.new() |> VFS.mount("/x/y", VFS.Memory.new(%{"/k" => "K"}))
+      iex> {:error, %VFS.Error{kind: :eisdir}} = VFS.rename(fs, "/x/y/k", "/x")
+      iex> {:error, %VFS.Error{kind: :eisdir}} = VFS.rename(fs, "/x", "/x/y/k")
+      iex> {:error, %VFS.Error{kind: :exdev}} = VFS.rename(fs, "/x/y/k", "/x/new")
       iex> :ok
       :ok
   """
@@ -368,7 +391,7 @@ defmodule VFS do
           {:ok, impl}
 
         mount_chain(impl, from) != mount_chain(impl, to) ->
-          {:error, Error.new(:exdev, path: to, mount: owning_mount(impl, to))}
+          {:error, cross_mount_error(impl, to)}
 
         true ->
           content = stream |> Enum.to_list() |> IO.iodata_to_binary()
@@ -378,6 +401,21 @@ defmodule VFS do
           end
       end
     end
+  end
+
+  # A directory at `to` is `:eisdir` whether or not the rename is also
+  # across mounts. Within one mount the write reports it; across mounts
+  # no write is attempted, so it is asked for here. Without this, a
+  # synthetic directory (owned by another mount, or by none) would be
+  # `:exdev` from below it and `:eisdir` from beside it.
+  defp cross_mount_error(impl, to) do
+    kind =
+      case Mountable.stat(impl, to) do
+        {:ok, %VFS.Stat{type: :directory}, _impl} -> :eisdir
+        _not_a_directory -> :exdev
+      end
+
+    Error.new(kind, path: to, mount: owning_mount(impl, to))
   end
 
   # The mountpoints that route `path`, outermost first: one per mount

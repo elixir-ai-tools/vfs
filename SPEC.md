@@ -11,7 +11,7 @@ A new library that replaces `feat/mountable-virtual-filesystem-core` in `just_ba
 > **Amended 2026-06-10** (pre-0.1.0 release): code sketches below were written before implementation and have been updated to match the shipped surface — the 10-callback protocol, `%VFS.Error{}` struct returns (the draft used bare atoms), the trimmed capability set, and no `grep`/`glob`/`cp`/`mv` helpers in the library (consumer-side compositions). The decision table and rationale are original. Where this document and the code disagree, that is a bug — see CLAUDE.md.
 >
 > **Amended 2026-12-29** (0.1.1, issue #4): additions to the `VFS` helper layer, none to the protocol's ten callbacks.
-> (2) `VFS.rename/3`: a write then a remove within one mount, `:exdev` across mounts, files only; no capability, since a native rename has no protocol entry point without a new callback.
+> (2) `VFS.rename/3`: a write then a remove within one mount, `:exdev` across mounts, files only (a directory at either end is `:eisdir`, a synthetic directory included, and `:eisdir` wins over `:exdev`); no capability, since a native rename has no protocol entry point without a new callback.
 > New telemetry event `[:vfs, :rename, _]`. This narrows the 2026-06-10 note above: `cp` stays a consumer-side composition, `mv` of a single file is now `VFS.rename/3`.
 > (3) `VFS.capabilities_at/2`: the capabilities of the mount that owns a path (a synthetic directory has only `:read`, a path no mount owns has none), and `VFS.has_capabilities_at?/3`, the predicate over it that a caller writes at a gate.
 >
