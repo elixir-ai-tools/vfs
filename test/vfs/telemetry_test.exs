@@ -20,6 +20,10 @@ defmodule VFS.TelemetryTest do
          [:vfs, :materialize],
          [:vfs, :mkdir],
          [:vfs, :rm],
+         [:vfs, :rm],
+         [:vfs, :rename],
+         [:vfs, :contents],
+         [:vfs, :diff],
          [:vfs, :append_file]
        ])}
   end
@@ -105,6 +109,108 @@ defmodule VFS.TelemetryTest do
 
     assert_received {:telemetry, [:vfs, :append_file, :stop], %{duration: _},
                      %{error: %VFS.Error{kind: :enoent}}}
+  end
+
+  test "rename emits :start/:stop with from and to" do
+    fs = VFS.new() |> VFS.mount("/", VFS.Memory.new(%{"/a" => "x"}))
+    {:ok, _} = VFS.rename(fs, "/a", "/b")
+
+    assert_received {:telemetry, [:vfs, :rename, :start], %{system_time: _},
+                     %{from: "/a", to: "/b", impl: VFS}}
+
+    assert_received {:telemetry, [:vfs, :rename, :stop], %{duration: _}, %{from: "/a", to: "/b"}}
+    refute_received {:telemetry, [:vfs, :write_file, _], _, _}
+    refute_received {:telemetry, [:vfs, :rm, _], _, _}
+  end
+
+  test "rename puts the error in :stop metadata" do
+    {:error, _} = VFS.rename(VFS.new(), "/a", "/b")
+
+    assert_received {:telemetry, [:vfs, :rename, :stop], %{duration: _},
+                     %{error: %VFS.Error{kind: :enoent}}}
+  end
+
+  test "contents emits :start then :stop with files and bytes, and no other helper's events" do
+    fs = VFS.new() |> VFS.mount("/", VFS.Memory.new(%{"/a" => "1", "/b/c" => "22"}))
+    {:ok, _, _} = VFS.contents(fs, max_files: 10)
+
+    assert_received {:telemetry, [:vfs, :contents, :start], %{system_time: _},
+                     %{impl: VFS, opts: [max_files: 10]}}
+
+    assert_received {:telemetry, [:vfs, :contents, :stop], %{duration: _, files: 2, bytes: 3},
+                     %{impl: VFS, opts: [max_files: 10]}}
+
+    refute_received {:telemetry, [:vfs, :walk, _], _, _}
+    refute_received {:telemetry, [:vfs, :read_file, _], _, _}
+    refute_received {:telemetry, [:vfs, :stream_read, _], _, _}
+  end
+
+  test "contents emits :stop with zero counts and :error on failure" do
+    fs = VFS.new() |> VFS.mount("/", VFS.Memory.new(%{"/a" => "1", "/b" => "22"}))
+
+    {:error, %VFS.Error{kind: :einval}} = VFS.contents(fs, max_bytes: 2)
+    assert_received {:telemetry, [:vfs, :contents, :start], _, %{impl: VFS}}
+
+    assert_received {:telemetry, [:vfs, :contents, :stop], %{duration: _, files: 0, bytes: 0},
+                     %{impl: VFS, error: %VFS.Error{kind: :einval, path: "/b"}}}
+
+    {:error, %VFS.Error{kind: :einval}} = VFS.contents(fs, :not_options)
+    assert_received {:telemetry, [:vfs, :contents, :start], _, %{opts: :not_options}}
+
+    assert_received {:telemetry, [:vfs, :contents, :stop], %{files: 0, bytes: 0},
+                     %{error: %VFS.Error{kind: :einval, path: nil}}}
+  end
+
+  test "diff emits :start then :stop with counts and bytes read, and no other helper's events" do
+    before = VFS.Memory.new(%{"/same" => "s", "/edit" => "a", "/grow" => "a", "/old" => "x"})
+
+    later =
+      VFS.new()
+      |> VFS.mount(
+        "/",
+        VFS.Memory.new(%{"/same" => "s", "/edit" => "b", "/grow" => "aa", "/new" => "nnn"})
+      )
+
+    {:ok, _, _} = VFS.diff(before, later)
+
+    assert_received {:telemetry, [:vfs, :diff, :start], %{system_time: _},
+                     %{impl: VFS, before_impl: VFS.Memory, opts: []}}
+
+    # later: 1 + 1 + 2 + 3 bytes; before: /same and /edit (equal sizes), 2 bytes.
+    assert_received {:telemetry, [:vfs, :diff, :stop],
+                     %{duration: _, added: 1, changed: 2, removed: 1, bytes: 9},
+                     %{impl: VFS, before_impl: VFS.Memory}}
+
+    refute_received {:telemetry, [:vfs, :walk, _], _, _}
+    refute_received {:telemetry, [:vfs, :read_file, _], _, _}
+    refute_received {:telemetry, [:vfs, :stream_read, _], _, _}
+  end
+
+  test "diff emits :stop with zero counts and :error on failure" do
+    fs = VFS.Memory.new(%{"/a" => "1"})
+    {:error, %VFS.Error{kind: :einval}} = VFS.diff(VFS.new(), fs, max_files: 0)
+
+    assert_received {:telemetry, [:vfs, :diff, :start], _, %{impl: VFS.Memory, before_impl: VFS}}
+
+    assert_received {:telemetry, [:vfs, :diff, :stop],
+                     %{duration: _, added: 0, changed: 0, removed: 0, bytes: 0},
+                     %{error: %VFS.Error{kind: :einval, path: "/a"}}}
+  end
+
+  test "contents refuses an over-limit file from stat.size, before reading it" do
+    TelemetryHelper.attach!([[:vfs, :cache, :hit], [:vfs, :cache, :miss]])
+
+    # LazyFake announces every read as a cache event.
+    lf = LazyFake.new(%{"/big" => String.duplicate("x", 100)})
+
+    assert {:error, %VFS.Error{kind: :einval, path: "/big"} = err} =
+             VFS.contents(lf, max_bytes: 99)
+
+    assert Exception.message(err) =~ "max_bytes"
+    refute_received {:telemetry, [:vfs, :cache, _], _, _}
+
+    assert {:ok, _, _} = VFS.contents(lf, max_bytes: 100)
+    assert_received {:telemetry, [:vfs, :cache, :miss], _, %{path: "/big"}}
   end
 
   test "lazy backend emits :cache, :miss on first read and :cache, :hit on second" do

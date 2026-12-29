@@ -21,6 +21,10 @@ defmodule VFS.ContractsTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
+  # Backends whose `stat.size` is the file's byte size, as `%VFS.Stat{}`
+  # documents. `:unknown_size` deliberately is not one of them.
+  @honest_backends [:memory, :lazy_fake, :git_fake, :app_service]
+
   # ─────────────────────────────────────────────────────────────────────
   # CONTRACT: walk yields exactly the read-reachable namespace
   # ─────────────────────────────────────────────────────────────────────
@@ -435,6 +439,338 @@ defmodule VFS.ContractsTest do
   end
 
   # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: rename/3 moves one file within one mount
+  # ─────────────────────────────────────────────────────────────────────
+  describe "rename/3 — moves within a mount, :exdev across mounts" do
+    # Paths where one can be a prefix of another, so a rename can meet a
+    # directory (:eisdir) or a file where a directory is needed (:enotdir).
+    # Run on a bare backend, through a mount table (one mount at "/m"), and
+    # through tables where "/x" is a synthetic directory: a directory only
+    # because of the mount at "/x/y", with and without a root mount.
+    @rename_cases [
+      {"a bare VFS.Memory", :bare, ["/a", "/a/b", "/a/b/c", "/b", "/d/c"]},
+      {"a mount table", ["/m"], ["/m/a", "/m/a/b", "/m/a/b/c", "/m/b", "/m/d/c"]},
+      {"a mount table with a synthetic directory", ["/", "/x/y"],
+       ["/a", "/a/b", "/x", "/x/new", "/x/y", "/x/y/f", "/x/y/f/g", "/b"]},
+      {"a rootless mount table with a synthetic directory", ["/x/y"],
+       ["/a", "/x", "/x/new", "/x/y", "/x/y/f", "/x/y/f/g", "/x/y/h"]}
+    ]
+
+    for {label, mounts, paths} <- @rename_cases do
+      property "any sequence of writes and renames on #{label} matches a plain map of binaries" do
+        mounts = unquote(mounts)
+        paths = unquote(paths)
+
+        start = rename_start(mounts)
+
+        op =
+          one_of([
+            tuple({constant(:write), member_of(paths), binary(max_length: 6)}),
+            tuple({constant(:rename), member_of(paths), member_of(paths)})
+          ])
+
+        check all ops <- list_of(op, max_length: 20), max_runs: 200 do
+          {fs, model} =
+            Enum.reduce(ops, {start, %{}}, fn op, {fs, model} ->
+              {result, expected} =
+                case op do
+                  {:write, path, bytes} ->
+                    {VFS.write_file(fs, path, bytes), model_write(model, mounts, path, bytes)}
+
+                  {:rename, from, to} ->
+                    {VFS.rename(fs, from, to), model_rename(model, mounts, from, to)}
+                end
+
+              case {result, expected} do
+                {{:ok, fs}, {:ok, model}} ->
+                  {fs, model}
+
+                {{:error, %VFS.Error{kind: kind}}, {:error, kind}} ->
+                  {fs, model}
+
+                {got, _} ->
+                  flunk(
+                    "#{inspect(op)} on #{inspect(model)}: got #{inspect(got)}, " <>
+                      "the model predicts #{inspect(expected)}"
+                  )
+              end
+            end)
+
+          walked = fs |> VFS.walk("/") |> Enum.map(&elem(&1, 0)) |> Enum.sort()
+          assert walked == model |> Map.keys() |> Enum.sort()
+
+          for {path, expected} <- model do
+            assert {:ok, ^expected, _} = VFS.read_file(fs, path)
+          end
+        end
+      end
+    end
+
+    # A synthetic directory is a path that is a directory only because a
+    # mount sits beneath it: "/x" with a mount at "/x/y". rename/3 promises
+    # :eisdir for a directory at either end; these pin that the promise
+    # covers this kind of directory, with and without a root mount.
+    for {label, root?} <- [{"with a root mount", true}, {"with no root mount", false}] do
+      test "to a synthetic directory is :eisdir and keeps the source, #{label}" do
+        fs = synthetic_mounts(unquote(root?))
+        # A source the table can hold in either shape, and one in each mount.
+        sources = if unquote(root?), do: ["/a.txt", "/x/y/k"], else: ["/x/y/k"]
+
+        for from <- sources do
+          {:ok, fs} = VFS.write_file(fs, from, "body")
+
+          assert {:error, %VFS.Error{kind: :eisdir, path: "/x"}} = VFS.rename(fs, from, "/x")
+          assert {:ok, "body", _} = VFS.read_file(fs, from)
+          assert {:ok, %VFS.Stat{type: :directory}, _} = VFS.stat(fs, "/x")
+          assert {:ok, ["y"], _} = VFS.readdir(fs, "/x")
+        end
+      end
+
+      test "from a synthetic directory is :eisdir and creates nothing, #{label}" do
+        fs = synthetic_mounts(unquote(root?))
+        before = fs |> VFS.walk("/", include_dirs: true) |> Enum.sort()
+
+        for to <- ["/b.txt", "/x/y/b.txt", "/x", "/elsewhere/b"] do
+          assert {:error, %VFS.Error{kind: :eisdir, path: "/x"}} = VFS.rename(fs, "/x", to)
+        end
+
+        assert before == fs |> VFS.walk("/", include_dirs: true) |> Enum.sort()
+        assert {false, _} = VFS.exists?(fs, "/b.txt")
+        assert {false, _} = VFS.exists?(fs, "/x/y/b.txt")
+      end
+    end
+
+    test "a backend file shadowed by a mount beneath it is a directory to rename, until umount" do
+      fs =
+        VFS.new()
+        |> VFS.mount("/", VFS.Memory.new(%{"/x" => "shadowed", "/a.txt" => "body"}))
+        |> VFS.mount("/x/y", VFS.Memory.new(%{"/k" => "K"}))
+
+      assert {:error, %VFS.Error{kind: :eisdir, path: "/x"}} = VFS.rename(fs, "/x", "/b.txt")
+      assert {:error, %VFS.Error{kind: :eisdir, path: "/x"}} = VFS.rename(fs, "/a.txt", "/x")
+      assert {:error, %VFS.Error{kind: :eisdir, path: "/x"}} = VFS.rename(fs, "/x/y/k", "/x")
+      assert {:ok, "body", _} = VFS.read_file(fs, "/a.txt")
+      assert {false, _} = VFS.exists?(fs, "/b.txt")
+
+      # As for a write: the root backend still holds a file at "/x", so
+      # nothing can be put below it there (moduledoc, "Synthetic directories").
+      assert {:error, %VFS.Error{kind: :enotdir}} = VFS.rename(fs, "/a.txt", "/x/new")
+      assert {:ok, "body", _} = VFS.read_file(fs, "/a.txt")
+
+      # The file is still in the root backend, byte for byte.
+      assert [{"/x/y", _}, {"/", root}] = VFS.mounts(fs)
+      assert {:ok, "shadowed", _} = VFS.read_file(root, "/x")
+
+      fs = VFS.umount(fs, "/x/y")
+      assert {:ok, %VFS.Stat{type: :regular}, _} = VFS.stat(fs, "/x")
+      assert {:ok, fs} = VFS.rename(fs, "/x", "/b.txt")
+      assert {:ok, "shadowed", fs} = VFS.read_file(fs, "/b.txt")
+      assert {:ok, fs} = VFS.rename(fs, "/a.txt", "/x")
+      assert {:ok, "body", _} = VFS.read_file(fs, "/x")
+    end
+
+    # A child of a synthetic directory belongs to whichever mount routes
+    # it, which is never the mount that made the directory synthetic.
+    test "to a child of a synthetic directory: the mount that owns the child decides" do
+      fs = synthetic_mounts(true)
+      {:ok, fs} = VFS.write_file(fs, "/a.txt", "body")
+      {:ok, fs} = VFS.write_file(fs, "/x/y/k", "K")
+
+      # "/x/new" is routed to the root mount, as "/a.txt" is: a plain move.
+      assert {:ok, moved} = VFS.rename(fs, "/a.txt", "/x/new")
+      assert {:ok, "body", moved} = VFS.read_file(moved, "/x/new")
+      assert {false, moved} = VFS.exists?(moved, "/a.txt")
+      # The synthetic directory now has a real entry beside the mount.
+      assert {:ok, ["new", "y"], moved} = VFS.readdir(moved, "/x")
+      assert {:ok, back} = VFS.rename(moved, "/x/new", "/a.txt")
+      assert {:ok, "body", _} = VFS.read_file(back, "/a.txt")
+
+      # From the mount beneath, "/x/new" is another mount.
+      assert {:error, %VFS.Error{kind: :exdev, path: "/x/new", mount: "/"}} =
+               VFS.rename(fs, "/x/y/k", "/x/new")
+
+      assert {:ok, "K", _} = VFS.read_file(fs, "/x/y/k")
+      assert {false, _} = VFS.exists?(fs, "/x/new")
+    end
+
+    test "to a child of a synthetic directory no mount owns is :exdev; a missing source is :enoent" do
+      fs = synthetic_mounts(false)
+      {:ok, fs} = VFS.write_file(fs, "/x/y/k", "K")
+
+      # A plain write there has nowhere to go; a rename says why it cannot.
+      assert {:error, %VFS.Error{kind: :enoent}} = VFS.write_file(fs, "/x/new", "body")
+
+      assert {:error, %VFS.Error{kind: :exdev, path: "/x/new", mount: nil}} =
+               VFS.rename(fs, "/x/y/k", "/x/new")
+
+      assert {:ok, "K", _} = VFS.read_file(fs, "/x/y/k")
+      assert {:ok, ["y"], _} = VFS.readdir(fs, "/x")
+
+      # The source is looked at first: nothing is at "/x/new" to move.
+      assert {:error, %VFS.Error{kind: :enoent, path: "/x/new"}} =
+               VFS.rename(fs, "/x/new", "/x/y/k")
+    end
+
+    # Both a directory target and a cross-mount rename: :eisdir wins, for a
+    # directory a backend holds as for a synthetic one, so the answer for a
+    # directory does not depend on how the mounts are laid out.
+    test "a directory at either end is :eisdir even when the rename is also across mounts" do
+      {:ok, fs} = VFS.write_file(mixed_mounts(), "/a", "body")
+      {:ok, fs} = VFS.write_file(fs, "/dir/f", "f")
+      {:ok, fs} = VFS.write_file(fs, "/svc/d/f", "s")
+
+      assert {:error, %VFS.Error{kind: :eisdir, path: "/svc/d", mount: "/svc"}} =
+               VFS.rename(fs, "/a", "/svc/d")
+
+      # A mountpoint is a directory.
+      assert {:error, %VFS.Error{kind: :eisdir, path: "/svc"}} = VFS.rename(fs, "/a", "/svc")
+      assert {:error, %VFS.Error{kind: :eisdir, path: "/dir"}} = VFS.rename(fs, "/dir", "/svc/x")
+      assert {:error, %VFS.Error{kind: :eisdir, path: "/svc/d"}} = VFS.rename(fs, "/svc/d", "/x")
+
+      # A file, or nothing, at a target in another mount is still :exdev.
+      assert {:error, %VFS.Error{kind: :exdev}} = VFS.rename(fs, "/a", "/svc/d/f")
+      assert {:error, %VFS.Error{kind: :exdev}} = VFS.rename(fs, "/a", "/svc/d/new")
+      assert {:ok, "body", _} = VFS.read_file(fs, "/a")
+      assert {:ok, "s", _} = VFS.read_file(fs, "/svc/d/f")
+    end
+
+    test "a target whose ancestor is a file returns :enotdir and keeps the source" do
+      fs = VFS.Memory.new(%{"/a" => "body", "/f" => "file"})
+
+      assert {:error, %VFS.Error{kind: :enotdir, path: "/f/x"}} = VFS.rename(fs, "/a", "/f/x")
+      assert {:ok, "body", _} = VFS.read_file(fs, "/a")
+    end
+
+    test "a file moved under itself (/a to /a/b) returns :enotdir and keeps the source" do
+      fs = VFS.Memory.new(%{"/a" => "body"})
+
+      assert {:error, %VFS.Error{kind: :enotdir, path: "/a/b"}} = VFS.rename(fs, "/a", "/a/b")
+      assert {:ok, "body", _} = VFS.read_file(fs, "/a")
+    end
+
+    test "across mounts returns :exdev and changes nothing" do
+      {:ok, fs} = VFS.write_file(mixed_mounts(), "/a", "body")
+      {:ok, fs} = VFS.write_file(fs, "/svc/b", "other")
+
+      assert {:error, %VFS.Error{kind: :exdev, path: "/svc/b"}} = VFS.rename(fs, "/a", "/svc/b")
+      assert {:error, %VFS.Error{kind: :exdev}} = VFS.rename(fs, "/svc/b", "/new")
+      assert {:ok, "body", _} = VFS.read_file(fs, "/a")
+      assert {:ok, "other", _} = VFS.read_file(fs, "/svc/b")
+    end
+
+    test "to a path no mount owns returns :exdev" do
+      fs = VFS.new() |> VFS.mount("/repo", VFS.Memory.new(%{"/a" => "x"}))
+      assert {:error, %VFS.Error{kind: :exdev}} = VFS.rename(fs, "/repo/a", "/elsewhere/a")
+    end
+
+    test ":exdev carries the outermost mountpoint that owns the target, nil when none does" do
+      inner =
+        VFS.new()
+        |> VFS.mount("/svc", VFS.Test.AppService.new(%{"/a" => "s"}))
+        |> VFS.mount("/mem", VFS.Memory.new())
+
+      fs = mixed_mounts() |> VFS.mount("/n", inner)
+      {:ok, fs} = VFS.write_file(fs, "/a", "body")
+
+      assert {:error, %VFS.Error{kind: :exdev, path: "/svc/b", mount: "/svc"}} =
+               VFS.rename(fs, "/a", "/svc/b")
+
+      assert {:error, %VFS.Error{kind: :exdev, path: "/b", mount: "/"}} =
+               VFS.rename(fs, "/n/svc/a", "/b")
+
+      # Between two mounts of the nested table: the outer mountpoint, as
+      # for every other error that table reports.
+      assert {:error, %VFS.Error{kind: :exdev, path: "/n/mem/b", mount: "/n"}} =
+               VFS.rename(fs, "/n/svc/a", "/n/mem/b")
+
+      # The nested table has no mount for "/other", the outer one still owns it.
+      assert {:error, %VFS.Error{kind: :exdev, path: "/n/other/b", mount: "/n"}} =
+               VFS.rename(fs, "/n/svc/a", "/n/other/b")
+
+      rootless = VFS.new() |> VFS.mount("/repo", VFS.Memory.new(%{"/a" => "x"}))
+
+      assert {:error, %VFS.Error{kind: :exdev, path: "/elsewhere/a", mount: nil}} =
+               VFS.rename(rootless, "/repo/a", "/elsewhere/a")
+    end
+
+    # LIMIT, pinned so it cannot change silently: the same-mount check
+    # follows `%VFS{}` mount tables only. A mount table held inside any
+    # other struct is opaque to it (seeing inside would take a protocol
+    # change), so a rename between that table's mounts is carried out as a
+    # write and a remove instead of returning :exdev.
+    test "a mount table inside a wrapper struct is treated as one mount: no :exdev" do
+      table =
+        VFS.new()
+        |> VFS.mount("/", VFS.Memory.new(%{"/a" => "body"}))
+        |> VFS.mount("/svc", VFS.Test.AppService.new())
+
+      assert {:error, %VFS.Error{kind: :exdev}} = VFS.rename(table, "/a", "/svc/a")
+
+      wrapped = VFS.Test.PassThrough.new(table)
+      assert {:ok, wrapped} = VFS.rename(wrapped, "/a", "/svc/a")
+      assert {:ok, "body", wrapped} = VFS.read_file(wrapped, "/svc/a")
+      assert {false, _} = VFS.exists?(wrapped, "/a")
+
+      # Mounting the wrapper changes nothing: the outer table sees one mount.
+      outer = VFS.new() |> VFS.mount("/w", VFS.Test.PassThrough.new(table))
+      assert {:ok, outer} = VFS.rename(outer, "/w/a", "/w/svc/a")
+      assert {:ok, "body", _} = VFS.read_file(outer, "/w/svc/a")
+    end
+
+    property "adversarial inputs: any from/to gives a result tuple or the malformed-path ArgumentError" do
+      seed = %{"/a" => "x", "/d/e" => "y"}
+      table = VFS.new() |> VFS.mount("/", VFS.Memory.new(seed)) |> VFS.mount("/m", VFS.Memory.new())
+
+      path =
+        one_of([
+          member_of(["/a", "/d", "/d/e", "/m/x", "/", "a", ""]),
+          normalized_path_gen(),
+          string(:printable),
+          map(binary(), &("/" <> &1)),
+          binary(),
+          term()
+        ])
+
+      check all from <- path,
+                to <- path,
+                fs <- member_of([VFS.Memory.new(seed), table]),
+                max_runs: 150 do
+        if absolute?(from) and absolute?(to) do
+          case VFS.rename(fs, from, to) do
+            {:ok, fs} -> assert is_struct(fs)
+            {:error, %VFS.Error{kind: kind}} -> assert kind in [:enoent, :eisdir, :enotdir, :exdev]
+          end
+        else
+          # The same error the other helpers raise for the same path.
+          bad = if absolute?(from), do: to, else: from
+          expected = assert_raise ArgumentError, fn -> VFS.read_file(fs, bad) end
+          raised = assert_raise ArgumentError, fn -> VFS.rename(fs, from, to) end
+          assert raised.message == expected.message
+        end
+      end
+    end
+
+    test "within one mount of a mount table, nested tables included" do
+      inner =
+        VFS.new()
+        |> VFS.mount("/svc", VFS.Test.AppService.new(%{"/a" => "s"}))
+        |> VFS.mount("/", VFS.Memory.new())
+
+      fs = VFS.new() |> VFS.mount("/n", inner)
+
+      {:ok, fs} = VFS.rename(fs, "/n/svc/a", "/n/svc/b")
+      assert {:ok, "s", fs} = VFS.read_file(fs, "/n/svc/b")
+      assert {:error, %VFS.Error{kind: :exdev}} = VFS.rename(fs, "/n/svc/b", "/n/b")
+    end
+
+    test "on a read-only mount returns :erofs and keeps the source" do
+      fs = mixed_mounts()
+      assert {:error, %VFS.Error{kind: :erofs}} = VFS.rename(fs, "/ro/a", "/ro/b")
+      assert {:ok, "ro", _} = VFS.read_file(fs, "/ro/a")
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
   # CONTRACT: capabilities_at/2 answers for the mount that owns the path
   # ─────────────────────────────────────────────────────────────────────
   #
@@ -506,6 +842,25 @@ defmodule VFS.ContractsTest do
       assert :write in VFS.capabilities_at(fs, "/n/a/b/f")
     end
 
+    test "a synthetic directory of the outer table is readable when a nested table owns the path" do
+      inner = VFS.new() |> VFS.mount("/a/b", VFS.Memory.new())
+      fs = VFS.new() |> VFS.mount("/n", inner) |> VFS.mount("/n/x/y", VFS.Memory.new())
+
+      assert {true, _} = VFS.exists?(fs, "/n/x")
+      assert {:ok, ["y"], _} = VFS.readdir(fs, "/n/x")
+      assert VFS.capabilities_at(fs, "/n/x") == MapSet.new([:read])
+      assert VFS.capabilities_at(fs, "/n/z") == MapSet.new()
+    end
+
+    test "a synthetic directory is readable when an empty nested table owns the root" do
+      fs = VFS.new() |> VFS.mount("/", VFS.new()) |> VFS.mount("/a/b", VFS.Memory.new())
+
+      assert VFS.capabilities_at(fs, "/") == MapSet.new([:read])
+      assert VFS.capabilities_at(fs, "/a") == MapSet.new([:read])
+      assert VFS.capabilities_at(fs, "/c") == MapSet.new()
+      assert :write in VFS.capabilities_at(fs, "/a/b")
+    end
+
     test "a path a mount owns is answered by that mount even above a deeper mount" do
       fs =
         VFS.new()
@@ -571,6 +926,12 @@ defmodule VFS.ContractsTest do
         # And the claim callers act on, against what a write really does.
         assert :write in caps == write_accepted?(fs, path),
                "write gate disagrees with write_file for #{inspect(spec)} at #{inspect(path)}"
+
+        # A directory the table answers for can at least be read.
+        if directory?(fs, path) do
+          assert :read in caps,
+                 "a directory without :read for #{inspect(spec)} at #{inspect(path)}"
+        end
       end
     end
 
@@ -914,6 +1275,230 @@ defmodule VFS.ContractsTest do
   end
 
   # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: every op agrees about what a path is — including the
+  # synthetic directories a mount table implies
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # A path that exists only because a deeper mount sits under it
+  # (`/x` with a mount at `/x/y`) is a directory: `stat`, `exists?` and
+  # `readdir` have always said so. The contract is that *every* op
+  # agrees with `stat`: a directory cannot be read or overwritten as a
+  # file, cannot be removed without `:recursive`, and `mkdir` on it is
+  # `:eexist`. And no sequence of ops may produce a path that is a
+  # regular file and, at the same time, an ancestor of a readable path.
+  #
+  # The bug this pins: `write_file(fs, "/x", _)` succeeded on a
+  # synthetic directory, leaving `/x` a regular file while `/x/y/k`
+  # still read — and `read_file(fs, "/x")` said `:enoent` for a path
+  # `stat` called a directory.
+  describe "op agreement: stat's answer binds every other op" do
+    test "the reported shape: write_file onto a synthetic directory is :eisdir" do
+      fs =
+        VFS.new()
+        |> VFS.mount("/", VFS.Memory.new(%{"/a" => "A"}))
+        |> VFS.mount("/x/y", VFS.Memory.new(%{"/k" => "K"}))
+
+      assert {:ok, %VFS.Stat{type: :directory}, _} = VFS.stat(fs, "/x")
+      assert {:error, %VFS.Error{kind: :eisdir}} = VFS.write_file(fs, "/x", "boom")
+      assert {:error, %VFS.Error{kind: :eisdir}} = VFS.read_file(fs, "/x")
+    end
+
+    property "a path stat calls a directory is a directory to every op" do
+      check all spec <- colliding_mount_table_spec(), max_runs: 300 do
+        fs = build_colliding_table(spec)
+        walked = walked_files(fs)
+
+        for path <- candidate_paths(spec) do
+          assert_ops_agree(fs, path, walked, spec, [])
+        end
+      end
+    end
+
+    property "no op sequence makes a path both a regular file and an ancestor of a readable path" do
+      check all spec <- colliding_mount_table_spec(),
+                ops <- list_of(namespace_op(candidate_paths(spec)), max_length: 8),
+                max_runs: 300 do
+        fs = build_colliding_table(spec)
+        assert_namespace_is_a_tree(fs, spec, [])
+
+        Enum.reduce(ops, {fs, []}, fn op, {fs, done} ->
+          fs2 =
+            case apply_namespace_op(fs, op) do
+              {:ok, %VFS{} = fs2} -> fs2
+              {:error, %VFS.Error{}} -> fs
+            end
+
+          done = [op | done]
+          assert_namespace_is_a_tree(fs2, spec, done)
+
+          for path <- candidate_paths(spec) do
+            assert_ops_agree(fs2, path, walked_files(fs2), spec, Enum.reverse(done))
+          end
+
+          {fs2, done}
+        end)
+      end
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: the synthetic-directory scan sees every mount below a path
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # `VFS.__synthetic_dir__/2` stops at the first mount that is not
+  # longer than the path, which is only sound while `mount/3` sorts by
+  # BYTE length. Sorted by character count, a multi-byte mountpoint
+  # (`/日日/a`: 5 characters, 9 bytes) lands behind a shorter-in-bytes
+  # ASCII one (`/abcde`: 6 characters, 6 bytes), the scan for `/日日`
+  # (7 bytes) stops at `/abcde`, and the original bug returns.
+  describe "synthetic directories above multi-byte mountpoints" do
+    test "a mount with fewer characters but more bytes than a sibling is still found" do
+      fs =
+        VFS.new()
+        |> VFS.mount("/", VFS.Memory.new())
+        |> VFS.mount("/日日/a", VFS.Memory.new(%{"/k" => "K"}))
+        |> VFS.mount("/abcde", VFS.Memory.new())
+
+      assert {true, _} = VFS.exists?(fs, "/日日")
+      assert {:ok, %VFS.Stat{type: :directory}, _} = VFS.stat(fs, "/日日")
+      assert {:error, %VFS.Error{kind: :eisdir}} = VFS.write_file(fs, "/日日", "boom")
+      assert {:error, %VFS.Error{kind: :eisdir}} = VFS.read_file(fs, "/日日")
+      assert {:ok, "K", _} = VFS.read_file(fs, "/日日/a/k")
+    end
+
+    test "mounts/1 is ordered by byte length, longest first" do
+      fs =
+        VFS.new()
+        |> VFS.mount("/abcde", VFS.Memory.new())
+        |> VFS.mount("/", VFS.Memory.new())
+        |> VFS.mount("/日日/a", VFS.Memory.new())
+
+      assert fs |> VFS.mounts() |> Enum.map(&elem(&1, 0)) == ["/日日/a", "/abcde", "/"]
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: opts that a backend tolerates never crash the mount table
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # `opts` arrive from LLM-generated tool calls. The mount table answers
+  # for synthetic directories itself, so it reads `:recursive` and
+  # `:parents` itself — and must be exactly as tolerant as the backend
+  # it stands in for: wherever the same call on a real directory of a
+  # `VFS.Memory` mount returns a tagged result, the call on a synthetic
+  # directory returns one too. Option values are read by truthiness,
+  # as `VFS.Memory` reads them.
+  describe "adversarial opts on synthetic directories" do
+    setup do
+      fs =
+        VFS.new()
+        |> VFS.mount("/", VFS.Memory.new(%{"/real/f" => "F"}))
+        |> VFS.mount("/x/y", VFS.Memory.new(%{"/k" => "K"}))
+
+      %{fs: fs}
+    end
+
+    test "rm reads :recursive by truthiness", %{fs: fs} do
+      for truthy <- [true, 1, "true", :yes, []] do
+        assert {:error, %VFS.Error{kind: :exdev}} = VFS.rm(fs, "/x", recursive: truthy)
+      end
+
+      for falsy <- [false, nil] do
+        assert {:error, %VFS.Error{kind: :eisdir}} = VFS.rm(fs, "/x", recursive: falsy)
+      end
+    end
+
+    test "mkdir reads :parents by truthiness", %{fs: fs} do
+      for truthy <- [true, 1, "true", :yes, []] do
+        assert {:ok, ^fs} = VFS.mkdir(fs, "/x", parents: truthy)
+      end
+
+      for falsy <- [false, nil] do
+        assert {:error, %VFS.Error{kind: :eexist}} = VFS.mkdir(fs, "/x", parents: falsy)
+      end
+    end
+
+    property "any :recursive / :parents value gives the result a real directory gives",
+             %{fs: fs} do
+      check all value <- term(), max_runs: 200 do
+        assert tagged_kind(fn -> VFS.rm(fs, "/x", recursive: value) end) ==
+                 if(value, do: :exdev, else: :eisdir)
+
+        assert tagged_kind(fn -> VFS.mkdir(fs, "/x", parents: value) end) ==
+                 tagged_kind(fn -> VFS.mkdir(fs, "/real", parents: value) end)
+      end
+    end
+
+    property "any opts shape a real directory tolerates, a synthetic directory tolerates",
+             %{fs: fs} do
+      check all opts <- odd_opts(), max_runs: 300 do
+        for op <- [
+              &VFS.rm(fs, &1, opts),
+              &VFS.mkdir(fs, &1, opts),
+              &VFS.write_file(fs, &1, "boom", opts),
+              &VFS.stream_read(fs, &1, opts)
+            ] do
+          case tagged_kind(fn -> op.("/real") end) do
+            {:raised, _} ->
+              :ok
+
+            _tagged ->
+              on_synthetic = tagged_kind(fn -> op.("/x") end)
+
+              refute match?({:raised, _}, on_synthetic), """
+              opts #{inspect(opts)} are tolerated on a real directory but raised on a
+              synthetic one: #{inspect(on_synthetic)}
+              """
+          end
+        end
+      end
+    end
+
+    test "mkdir of a child with a malformed opts list does what a real parent does", %{fs: fs} do
+      for opts <- [
+            [{:parents, false}, 7],
+            [7, {:parents, false}],
+            [{:parents, nil}, 1],
+            [{:parents, false} | :x],
+            [{:parents, false}, {:a}]
+          ] do
+        assert tagged_kind(fn -> VFS.mkdir(fs, "/real/new", opts) end) == :ok
+        assert tagged_kind(fn -> VFS.mkdir(fs, "/x/new", opts) end) == :ok, inspect(opts)
+      end
+    end
+
+    # A synthetic directory is an existing parent, so below it the mount
+    # table must be indistinguishable from a real directory — same
+    # result, and no raise the backend would not have raised.
+    property "any opts shape gives the same result under a synthetic directory as under a real one",
+             %{fs: fs} do
+      check all opts <- odd_opts(), max_runs: 300 do
+        for {name, op} <- [
+              rm: &VFS.rm(fs, &1, opts),
+              mkdir: &VFS.mkdir(fs, &1, opts),
+              write_file: &VFS.write_file(fs, &1, "boom", opts),
+              stream_read: &VFS.stream_read(fs, &1, opts)
+            ],
+            below <- ["/new", "/g/new"] do
+          case tagged_kind(fn -> op.("/real" <> below) end) do
+            {:raised, _} ->
+              :ok
+
+            under_real ->
+              under_synthetic = tagged_kind(fn -> op.("/x" <> below) end)
+
+              assert under_synthetic == under_real, """
+              #{name} at #{below} with opts #{inspect(opts)}:
+              under a real directory:      #{inspect(under_real)}
+              under a synthetic directory: #{inspect(under_synthetic)}
+              """
+          end
+        end
+      end
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
   # CONTRACT: adversarial inputs to public API don't crash; either
   # succeed deterministically or fail deterministically with :einval
   # (or ArgumentError for constructors).
@@ -961,6 +1546,304 @@ defmodule VFS.ContractsTest do
     end
   end
 
+  # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: VFS.Memory's directory index always equals a full scan
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # `VFS.Memory` documents that `children` is derived from `tree` and
+  # `dirs`. A stale index is a silent wrong answer from `exists?`, `stat`
+  # or `readdir`, so the index is compared with a from-scratch scan after
+  # every step of a random history, not only at the end. See issue #4.
+  describe "VFS.Memory: directory index = full scan" do
+    @index_paths for a <- ~w(a b c), b <- ["", "/x", "/y", "/x/1", "/x/2/3"], do: "/" <> a <> b
+
+    property "after every write/rm/mkdir the index equals a scan of tree and dirs" do
+      check all seed <- index_seed(),
+                ops <- list_of(index_op(), min_length: 1, max_length: 60),
+                max_runs: 200 do
+        Enum.reduce(ops, VFS.Memory.new(seed), fn op, mem ->
+          mem =
+            case apply_index_op(mem, op) do
+              {:ok, mem} -> mem
+              {:error, %VFS.Error{}} -> mem
+            end
+
+          assert mem.children == scan_index(mem),
+                 "index diverged from a full scan after #{inspect(op)}"
+
+          mem
+        end)
+      end
+    end
+
+    property "a struct built by hand, without an index, behaves like one built by new/1" do
+      check all seed <- index_seed(),
+                dirs <- list_of(member_of(@index_paths), max_length: 4),
+                max_runs: 100 do
+        built =
+          Enum.reduce(dirs, VFS.Memory.new(seed), fn dir, mem ->
+            case VFS.Mountable.mkdir(mem, dir, parents: true) do
+              {:ok, mem} -> mem
+              {:error, %VFS.Error{}} -> mem
+            end
+          end)
+
+        by_hand = %VFS.Memory{tree: built.tree, dirs: built.dirs, mtimes: built.mtimes}
+
+        for path <- ["/" | @index_paths] do
+          assert observe(by_hand, path) == observe(built, path)
+          assert walked(by_hand, path) == walked(built, path)
+        end
+
+        assert walked(VFS.mount(VFS.new(), "/m", by_hand), "/") ==
+                 walked(VFS.mount(VFS.new(), "/m", built), "/")
+
+        # The index is built on the first op and threaded back, reads included.
+        {_, threaded} = VFS.Mountable.exists?(by_hand, "/")
+        assert threaded.children == scan_index(built)
+      end
+    end
+
+    # Reductions, not wall-clock: deterministic per process, so this
+    # cannot flake under a loaded CI runner. Linear work gives a ratio
+    # near 4 when N quadruples; the old key scan gave about 16.
+    test "writing N files costs work roughly linear in N" do
+      small = reductions(fn -> write_files(VFS.Memory.new(), 1_000) end)
+      large = reductions(fn -> write_files(VFS.Memory.new(), 4_000) end)
+
+      assert large < small * 8,
+             "writing 4x the files cost #{Float.round(large / small, 1)}x the work"
+    end
+
+    test "new/1 costs work roughly linear in the seed size" do
+      small_seed = file_seed(1_000)
+      large_seed = file_seed(4_000)
+      small = reductions(fn -> VFS.Memory.new(small_seed) end)
+      large = reductions(fn -> VFS.Memory.new(large_seed) end)
+
+      assert large < small * 8,
+             "a 4x seed cost #{Float.round(large / small, 1)}x the work"
+    end
+
+    test "a miss costs the same however many files exist" do
+      small_mem = VFS.Memory.new(file_seed(1_000))
+      large_mem = VFS.Memory.new(file_seed(8_000))
+
+      miss = fn mem ->
+        reductions(fn ->
+          {false, _} = VFS.Mountable.exists?(mem, "/d3/missing")
+          {:error, %VFS.Error{kind: :enoent}} = VFS.Mountable.stream_read(mem, "/nope/missing", [])
+        end)
+      end
+
+      assert miss.(large_mem) < miss.(small_mem) * 2
+    end
+
+    # `VFS.Default.walk/3` does not thread the impl between steps, so a
+    # hand-built struct must be indexed once for the whole walk, not once
+    # per `stat`/`readdir`. One index build is linear, so the hand-built
+    # walk may cost a small multiple of the indexed one; re-indexing per
+    # step cost about 1,000x at this size.
+    test "walk over a hand-built struct costs about the same as over one from new/1" do
+      built = VFS.Memory.new(file_seed(2_000))
+      by_hand = %VFS.Memory{tree: built.tree, mtimes: built.mtimes}
+      count = fn fs -> reductions(fn -> fs |> VFS.Mountable.walk("/", []) |> Enum.count() end) end
+
+      assert count.(by_hand) < count.(built) * 3
+
+      mounted = &VFS.mount(VFS.new(), "/m", &1)
+      assert count.(mounted.(by_hand)) < count.(mounted.(built)) * 3
+    end
+
+    # A `%VFS.Memory{}` created by 0.1.0 (persisted with
+    # `:erlang.term_to_binary/1`, or held across a hot code upgrade) has no
+    # `:children` key at all. Every op must treat it like an unindexed
+    # struct, and hand back one that has the key.
+    test "a struct with no :children key (a 0.1.0 value) works with every op" do
+      built = VFS.Memory.new(%{"/a/b" => "x", "/a/c/d" => "y"})
+      old = Map.delete(built, :children)
+      refute is_map_key(old, :children)
+
+      assert {true, mem} = VFS.Mountable.exists?(old, "/a")
+      assert mem == built
+      assert {:ok, %VFS.Stat{type: :directory}, ^built} = VFS.Mountable.stat(old, "/a")
+      assert {:ok, ["b", "c"], ^built} = VFS.Mountable.readdir(old, "/a")
+
+      assert {:ok, stream, ^built} = VFS.Mountable.stream_read(old, "/a/b", [])
+      assert IO.iodata_to_binary(Enum.to_list(stream)) == "x"
+
+      assert walked(old, "/") == walked(built, "/")
+
+      assert walked(VFS.mount(VFS.new(), "/m", old), "/") ==
+               walked(VFS.mount(VFS.new(), "/m", built), "/")
+
+      assert {:ok, written} = VFS.Mountable.write_file(old, "/a/e", "z", [])
+      assert written.children == scan_index(written)
+      assert {:ok, ["b", "c", "e"], _} = VFS.Mountable.readdir(written, "/a")
+
+      assert {:ok, made} = VFS.Mountable.mkdir(old, "/a/new", [])
+      assert made.children == scan_index(made)
+
+      assert {:ok, removed} = VFS.Mountable.rm(old, "/a/b", [])
+      assert removed.children == scan_index(removed)
+      assert {:ok, emptied} = VFS.Mountable.rm(old, "/a", recursive: true)
+      assert emptied.children == %{}
+
+      assert {:error, %VFS.Error{kind: :enoent}} = VFS.Mountable.stat(old, "/nope")
+    end
+
+    property "any non-map :children is rebuilt like nil" do
+      check all junk <- non_binary_term(), not is_map(junk), max_runs: 25 do
+        built = VFS.Memory.new(%{"/a/b" => "x"})
+        assert {true, ^built} = VFS.Mountable.exists?(%{built | children: junk}, "/a")
+      end
+    end
+
+    # A hand-built struct whose keys are not normalized absolute paths is
+    # a state `new/1` rejects, and what the ops return for it is undefined.
+    # But they must return: a trailing-slash or relative key used to put an
+    # empty name into the index, which the default walk joined back onto
+    # the same directory and followed forever. Only termination and
+    # no-raise are asserted here.
+    property "every op terminates and does not raise on a hand-built struct with arbitrary keys" do
+      check all tree_keys <- list_of(hostile_key(), max_length: 5),
+                dir_keys <- list_of(hostile_key(), max_length: 3),
+                max_runs: 150,
+                max_shrinking_steps: 5 do
+        by_hand = %VFS.Memory{tree: Map.new(tree_keys, &{&1, "x"}), dirs: MapSet.new(dir_keys)}
+        probes = ["/", "/a", "/a/b", "/b" | for("/" <> _ = key <- tree_keys ++ dir_keys, do: key)]
+
+        task =
+          Task.async(fn ->
+            for fs <- [by_hand, VFS.mount(VFS.new(), "/m", by_hand)], path <- probes do
+              {_, _} = VFS.Mountable.exists?(fs, path)
+              _ = VFS.Mountable.stat(fs, path)
+              _ = VFS.Mountable.readdir(fs, path)
+              _ = VFS.Mountable.stream_read(fs, path, [])
+              _ = VFS.Mountable.write_file(fs, path <> "/new", "y", [])
+              _ = VFS.Mountable.mkdir(fs, path <> "/dir", parents: true)
+              _ = VFS.Mountable.rm(fs, path, recursive: true)
+              fs |> VFS.Mountable.walk(path, include_dirs: true) |> Enum.count()
+            end
+          end)
+
+        result = Task.yield(task, 5_000) || Task.shutdown(task, :brutal_kill)
+
+        assert {:ok, counts} = result,
+               "an op hung or raised on keys #{inspect(tree_keys)} / #{inspect(dir_keys)}"
+
+        assert Enum.all?(counts, &is_integer/1)
+      end
+    end
+
+    test "readdir lists files, explicit dirs and implicit dirs once each, sorted" do
+      mem = VFS.Memory.new(%{"/d/b" => "", "/d/sub/f" => "", "/d/a" => ""})
+      {:ok, mem} = VFS.Mountable.mkdir(mem, "/d/empty", [])
+      {:ok, mem} = VFS.Mountable.mkdir(mem, "/d/sub", parents: true)
+
+      assert {:ok, ["a", "b", "empty", "sub"], _} = VFS.Mountable.readdir(mem, "/d")
+      assert {:ok, [], _} = VFS.Mountable.readdir(mem, "/d/empty")
+    end
+
+    test "removing the last child drops implicit parents but keeps explicit ones" do
+      {:ok, mem} = VFS.Mountable.mkdir(VFS.Memory.new(), "/keep", [])
+      {:ok, mem} = VFS.Mountable.write_file(mem, "/keep/gone/deep/f", "x", [])
+      {:ok, mem} = VFS.Mountable.rm(mem, "/keep/gone/deep/f", [])
+
+      assert {false, _} = VFS.Mountable.exists?(mem, "/keep/gone")
+      assert {:ok, [], _} = VFS.Mountable.readdir(mem, "/keep")
+      assert {:ok, ["keep"], _} = VFS.Mountable.readdir(mem, "/")
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: VFS.Memory's cost for one path does not grow with the
+  # square of its depth
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # Paths come from LLM tool calls and sandboxed scripts and nothing caps
+  # their length. Every index operation climbs a path's ancestors; taking
+  # each parent with `VFS.Path.dirname/1` (split and re-join the whole
+  # path) made one path of depth D cost O(D^2) work and store O(D^2)
+  # bytes of freshly copied ancestor keys.
+  describe "VFS.Memory: one deep path costs work linear in its depth" do
+    property "__split__/1 = {VFS.Path.dirname/1, VFS.Path.basename/1} on normalized paths" do
+      check all segments <-
+                  list_of(string(:printable, min_length: 1, max_length: 80), max_length: 12),
+                path = VFS.Path.normalize("/" <> Enum.join(segments, "/")),
+                max_runs: 500 do
+        assert VFS.Memory.__split__(path) == {VFS.Path.dirname(path), VFS.Path.basename(path)}
+      end
+    end
+
+    test "__split__/1 on the root, one segment, and multi-byte names" do
+      assert VFS.Memory.__split__("/") == {"/", ""}
+      assert VFS.Memory.__split__("/a") == {"/", "a"}
+      assert VFS.Memory.__split__("/日本/語") == {"/日本", "語"}
+    end
+
+    # Reductions, like the scaling tests above. Linear work gives a ratio
+    # near 4 when the depth quadruples; split-and-re-join gave about 16.
+    # What reductions do not see: every ancestor is a map key, and the VM
+    # hashes a key's bytes without charging reductions for them. That
+    # O(depth x length) hashing remains (see the `VFS.Memory` moduledoc);
+    # these tests pin the work done in Elixir code, which was ~60x larger.
+    for {name, op} <- [
+          {"new/1", quote(do: fn path -> VFS.Memory.new(%{path => "x"}) end)},
+          {"write_file",
+           quote(do: fn path -> VFS.Mountable.write_file(VFS.Memory.new(), path, "x", []) end)},
+          {"mkdir parents: true",
+           quote(do: fn path -> VFS.Mountable.mkdir(VFS.Memory.new(), path, parents: true) end)}
+        ] do
+      test "#{name} on a path 4x as deep costs about 4x the work" do
+        op = unquote(op)
+        shallow = deep_path(250)
+        deep = deep_path(1_000)
+        small = reductions(fn -> op.(shallow) end)
+        large = reductions(fn -> op.(deep) end)
+
+        assert large < small * 8,
+               "a path 4x as deep cost #{Float.round(large / small, 1)}x the work"
+      end
+    end
+
+    test "rm on a path 4x as deep costs about 4x the work" do
+      [small, large] =
+        for depth <- [250, 1_000] do
+          path = deep_path(depth)
+          mem = VFS.Memory.new(%{path => "x"})
+
+          reductions(fn ->
+            {:ok, %VFS.Memory{children: children}} = VFS.Mountable.rm(mem, path, [])
+            assert children == %{}
+          end)
+        end
+
+      assert large < small * 8,
+             "a path 4x as deep cost #{Float.round(large / small, 1)}x the work"
+    end
+
+    # Ancestor keys must share the path's bytes, not copy them. The measure
+    # has to see sharing: `:erlang.external_size/1` counts every
+    # sub-binary in full (it reports quadratic bytes even when they are
+    # shared), and `:erts_debug.flat_size/1` counts no off-heap bytes at
+    # all (it reports linear even when they are copied). So: build the
+    # struct in a fresh process, collect garbage, and add the heap words
+    # the struct occupies (`:erts_debug.size/1`, which counts a shared
+    # subterm once) to the off-heap binaries the process still references
+    # (`Process.info(pid, :binary)`, one entry per distinct binary).
+    test "the struct for one deep path retains bytes linear in its depth" do
+      small = retained_bytes(fn -> VFS.Memory.new(%{deep_path(500) => "x"}) end)
+      large = retained_bytes(fn -> VFS.Memory.new(%{deep_path(2_000) => "x"}) end)
+
+      assert large < small * 8,
+             "a path 4x as deep retained #{Float.round(large / small, 1)}x the bytes"
+
+      {:ok, made} = VFS.Mountable.mkdir(VFS.Memory.new(), deep_path(500), parents: true)
+      assert retained_bytes(fn -> made end) < small * 8
+    end
+  end
+
   describe "adversarial inputs: VFS.Memory.new/1 never produces inconsistent state" do
     property "any seed accepted produces stat/readdir agreement on every accepted path" do
       check all paths <- list_of(member_of(["/a", "/b/c", "/d/e/f"]), min_length: 1, max_length: 5),
@@ -1005,6 +1888,145 @@ defmodule VFS.ContractsTest do
     end
   end
 
+  describe "adversarial inputs: VFS.Memory.new/1 rejects anything that is not a plain map" do
+    # `new/1`'s @spec takes a map. Hosts hand it lists of pairs, keyword
+    # lists, nil, structs — each must be an ArgumentError that names the
+    # function, never a FunctionClauseError (says nothing useful) and
+    # never a silently empty backend (a Range used to yield one,
+    # because the seed comprehension skipped non-pair elements).
+    property "any non-map term raises ArgumentError naming VFS.Memory.new/1" do
+      check all term <- non_plain_map_term(), max_runs: 300 do
+        error = assert_raise ArgumentError, fn -> VFS.Memory.new(term) end
+        assert error.message =~ "VFS.Memory.new/1 expects a map"
+      end
+    end
+
+    property "the message stays bounded however large the argument is" do
+      check all n <- integer(1_000..5_000), max_runs: 10 do
+        huge = for i <- 1..n, do: {"/file-#{i}", String.duplicate("x", 1_000)}
+        error = assert_raise ArgumentError, fn -> VFS.Memory.new(huge) end
+        assert byte_size(error.message) < 2_000
+      end
+    end
+  end
+
+  describe "adversarial inputs: VFS.Memory.new/1 shows the offending relative path" do
+    property "any relative seed path raises ArgumentError whose message contains that path" do
+      check all path <- relative_path(), max_runs: 200 do
+        error = assert_raise ArgumentError, fn -> VFS.Memory.new(%{path => "x"}) end
+        assert error.message =~ "VFS.Memory.new/1"
+        assert error.message =~ "absolute"
+        assert error.message =~ inspect(path)
+      end
+    end
+
+    property "VFS.Path.normalize/1 on any relative path names that path" do
+      check all path <- relative_path(), max_runs: 200 do
+        error = assert_raise ArgumentError, fn -> VFS.Path.normalize(path) end
+        assert error.message =~ inspect(path)
+      end
+    end
+  end
+
+  describe "adversarial inputs: VFS.mount/3 rejects anything that is not a filesystem" do
+    # Documented on `VFS.mount/3`: "Raises `ArgumentError` if `backend`
+    # is not a filesystem — a struct that implements `VFS.Mountable`."
+    # That has to hold for every term, at the call — not as a
+    # FunctionClauseError here or a protocol error at first use.
+    property "any term that does not implement VFS.Mountable raises ArgumentError" do
+      check all term <- one_of([non_plain_map_term(), term()]), max_runs: 300 do
+        error = assert_raise ArgumentError, fn -> VFS.mount(VFS.new(), "/data", term) end
+        assert error.message =~ "VFS.Mountable"
+      end
+    end
+
+    property "any plain map is pointed at VFS.Memory.new/1" do
+      check all files <- map_of(string(:printable, max_length: 10), binary(max_length: 10)),
+                max_runs: 100 do
+        error = assert_raise ArgumentError, fn -> VFS.mount(VFS.new(), "/data", files) end
+        assert error.message =~ "VFS.mount/3 expects a filesystem"
+        assert error.message =~ "VFS.Memory.new/1"
+      end
+    end
+  end
+
+  describe "adversarial inputs: argument errors never echo file contents" do
+    # Seeds carry file CONTENTS (a `.env`, a token file). Downstream
+    # packages forward `Exception.message/1` to their own users and
+    # logs, so a message may show paths and shapes but never a value.
+    property "VFS.Memory.new/1 messages never contain a seed value" do
+      check all secret <- secret(),
+                path <- member_of(["/.env", ".env", "", "/a/../.env"]),
+                bad <- bad_seed(path, secret),
+                max_runs: 300 do
+        error = assert_raise ArgumentError, fn -> VFS.Memory.new(bad) end
+        refute error.message =~ "sk-live-"
+      end
+    end
+
+    # The keys of the map given to `mount/3` itself ARE printed: it is a
+    # candidate seed, so they are paths. Nothing below that level is.
+    property "VFS.mount/3 messages never contain a value from a map or list of files" do
+      check all secret <- secret(),
+                path <- member_of(["/.env", ".env", ""]),
+                bad <-
+                  one_of([
+                    member_of([
+                      %{path => secret},
+                      %{path => String.to_atom(secret)},
+                      [{path, secret}],
+                      {path, secret},
+                      secret,
+                      [secret]
+                    ]),
+                    map(secret_container(secret), &%{path => &1}),
+                    map(secret_container(secret), &%{&1 => "x"}),
+                    map(secret_container(secret), &[{path, &1}]),
+                    map(secret_container(secret), &[&1]),
+                    map(secret_container(secret), &{:ok, &1})
+                  ]),
+                max_runs: 300 do
+        error = assert_raise ArgumentError, fn -> VFS.mount(VFS.new(), "/data", bad) end
+        refute error.message =~ "sk-live-"
+      end
+    end
+  end
+
+  describe "adversarial inputs: argument error messages have a hard size bound" do
+    # `inspect/2` limits are advisory: a custom `Inspect` impl can
+    # ignore them (VFS.Test.LoudInspect renders 1 MB). The bound must
+    # hold anyway, and the message must stay valid UTF-8 after any
+    # truncation.
+    @max_message_bytes 2_000
+
+    property "VFS.Memory.new/1: any argument built around a loud or huge term stays bounded" do
+      check all bad <- oversized_argument(), max_runs: 100 do
+        error = assert_raise ArgumentError, fn -> VFS.Memory.new(bad) end
+        assert byte_size(error.message) < @max_message_bytes
+        assert String.valid?(error.message)
+      end
+    end
+
+    property "VFS.mount/3: any argument built around a loud or huge term stays bounded" do
+      check all bad <- oversized_argument(), max_runs: 100 do
+        error = assert_raise ArgumentError, fn -> VFS.mount(VFS.new(), "/data", bad) end
+        assert byte_size(error.message) < @max_message_bytes
+        assert String.valid?(error.message)
+      end
+    end
+
+    property "VFS.Memory.new/1: any relative path, however long, gives a bounded valid message" do
+      check all char <- member_of(["a", "é", "日", "😀", <<0>>, <<255>>]),
+                n <- integer(1..2_000),
+                max_runs: 100 do
+        path = String.duplicate(char, n)
+        error = assert_raise ArgumentError, fn -> VFS.Memory.new(%{path => "x"}) end
+        assert byte_size(error.message) < @max_message_bytes
+        assert String.valid?(error.message)
+      end
+    end
+  end
+
   describe "adversarial inputs: stream_read opts never crash" do
     setup do
       mem = VFS.Memory.new(%{"/x" => "a\nb\nc\nd\n"})
@@ -1039,6 +2061,744 @@ defmodule VFS.ContractsTest do
       end
     end
   end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: contents/2 is exactly walk's regular files, each with its
+  # read_file result
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # `VFS.contents/2` documents itself as "every regular file reachable
+  # through `read_file/2`". That is the same namespace `walk/3` yields,
+  # so a shadowed path must not appear and no reachable file may be
+  # missing — over every backend shape, not only `VFS.Memory`.
+  describe "contents/2 = walk's regular files with their read_file results" do
+    property "equals {path => read_file(path)} over walk, for any mount table and backend" do
+      check all spec <- any_backend_mount_table_spec(), max_runs: 150 do
+        fs = build_any_backend_mount_table(spec)
+
+        expected =
+          for {path, %VFS.Stat{type: :regular}} <- VFS.walk(fs, "/"), into: %{} do
+            {:ok, bin, _} = VFS.read_file(fs, path)
+            {path, bin}
+          end
+
+        assert {:ok, contents, _fs} = VFS.contents(fs)
+
+        assert contents == expected, """
+        contents/2 disagrees with walk + read_file.
+        Mount table: #{inspect(spec, pretty: true)}
+        """
+
+        # Independent of walk: the model built from the spec by
+        # longest-prefix ownership.
+        assert contents == model_contents(spec)
+      end
+    end
+
+    test "a path shadowed by a longer mount does not appear" do
+      fs =
+        VFS.new()
+        |> VFS.mount("/", VFS.Memory.new(%{"/a/old" => "shadowed", "/top" => "t"}))
+        |> VFS.mount("/a", VFS.Test.GitFake.commit(%{"/new" => "live"}))
+
+      assert {:ok, %{"/top" => "t", "/a/new" => "live"}, _} = VFS.contents(fs)
+    end
+
+    test "directories are not listed: an empty directory does not appear" do
+      {:ok, mem} = VFS.mkdir(VFS.Memory.new(%{"/a" => "1"}), "/empty/nested", parents: true)
+      assert {:ok, %{"/a" => "1"}, _} = VFS.contents(mem)
+      assert {:ok, %{}, _} = VFS.contents(VFS.new())
+    end
+
+    test "an error reading any one file fails the whole call with that error" do
+      # UnreadableDir lists `/ok` as a regular file but cannot read it.
+      assert {:error, %VFS.Error{kind: :enotsup, path: "/ok"}} =
+               VFS.contents(VFS.Test.UnreadableDir.new())
+
+      fs =
+        VFS.new()
+        |> VFS.mount("/", VFS.Memory.new(%{"/fine" => "x"}))
+        |> VFS.mount("/m", VFS.Test.UnreadableDir.new())
+
+      assert {:error, %VFS.Error{kind: :enotsup, path: "/m/ok", mount: "/m"}} = VFS.contents(fs)
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: contents/2 bounds — :max_files and :max_bytes
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # A bound that is exceeded fails the whole call with `:einval` carrying
+  # the path that crossed it; a bound that is not exceeded changes
+  # nothing. Both directions matter: a bound that is silently ignored
+  # lets an object store be read into memory, and one that fires early
+  # loses data the caller asked for.
+  describe "contents/2 bounds" do
+    property "succeeds iff entries <= :max_entries, files <= :max_files and bytes <= :max_bytes" do
+      check all spec <- any_backend_mount_table_spec(),
+                max_entries <- one_of([constant(:infinity), integer(0..25)]),
+                max_files <- one_of([constant(:infinity), integer(0..12)]),
+                max_bytes <- one_of([constant(:infinity), integer(0..40)]),
+                max_runs: 300 do
+        fs = build_any_backend_mount_table(spec)
+        all = model_contents(spec)
+        opts = [max_entries: max_entries, max_files: max_files, max_bytes: max_bytes]
+
+        fits? =
+          within?(entry_count(fs), max_entries) and within?(map_size(all), max_files) and
+            within?(total_bytes(all), max_bytes)
+
+        case VFS.contents(fs, opts) do
+          {:ok, contents, _fs} ->
+            assert fits?, "bounds #{inspect(opts)} were ignored for #{inspect(all)}"
+            assert contents == all
+
+          {:error, %VFS.Error{kind: :einval, path: path}} ->
+            refute fits?, "bounds #{inspect(opts)} fired early for #{inspect(all)}"
+            assert is_binary(path), "a bound error must name the path that crossed it"
+        end
+      end
+    end
+
+    test ":max_entries counts every entry the walk visits, directories and the root included" do
+      # "/", "/a", "/a/b" — one file, three entries.
+      mem = VFS.Memory.new(%{"/a/b" => "x"})
+
+      assert {:ok, %{"/a/b" => "x"}, _} = VFS.contents(mem, max_entries: 3, max_files: 1)
+
+      assert {:error, %VFS.Error{kind: :einval, path: "/a/b"} = err} =
+               VFS.contents(mem, max_entries: 2)
+
+      assert Exception.message(err) =~ "max_entries"
+      assert {:error, %VFS.Error{kind: :einval, path: "/"}} = VFS.contents(mem, max_entries: 0)
+    end
+
+    test "a file whose stat under-reports is never asked for more than the budget plus one byte" do
+      # One 1000-byte chunk behind a stat that says 0. Without a
+      # :byte_range the whole chunk would exist before the bound fired.
+      big = String.duplicate("x", 1000)
+      q = VFS.Test.Quirky.new(%{"/a" => ["1234"], "/big" => [big]}, size: 0, ranges: true)
+
+      assert {:error, %VFS.Error{kind: :einval, path: "/big"}} = VFS.contents(q, max_bytes: 10)
+      assert_received {:stream_read, "/a", [byte_range: {0, 11}]}
+      # 4 bytes used, 6 left: 7 asked for, to tell "exactly fits" from "over".
+      assert_received {:stream_read, "/big", [byte_range: {0, 7}]}
+
+      assert {:ok, %{"/big" => ^big}, _} = VFS.contents(q, max_bytes: 1004)
+      assert {:error, %VFS.Error{kind: :einval}} = VFS.contents(q, max_bytes: 1003)
+
+      # Unbounded: no range is imposed on the backend.
+      assert {:ok, _, _} = VFS.contents(q)
+      assert_received {:stream_read, "/big", []}
+    end
+
+    test "a backend that ignores :byte_range is still bounded by the bytes it returns" do
+      q = VFS.Test.Quirky.new(%{"/big" => [String.duplicate("x", 50)]}, size: 0)
+      assert {:error, %VFS.Error{kind: :einval, path: "/big"}} = VFS.contents(q, max_bytes: 49)
+      assert {:ok, _, _} = VFS.contents(q, max_bytes: 50)
+    end
+
+    test "iodata chunks are read and counted, as read_file/2 accepts them" do
+      q = VFS.Test.Quirky.new(%{"/f" => [["a", "b"], "c", [?d, [<<"e">>]]]})
+
+      assert {:ok, contents, _} = VFS.contents(q)
+      assert contents == walk_and_read(q)
+      assert contents == %{"/f" => "abcde"}
+
+      assert {:ok, ^contents, _} = VFS.contents(q, max_bytes: 5)
+      assert {:error, %VFS.Error{kind: :einval, path: "/f"}} = VFS.contents(q, max_bytes: 4)
+      assert {:ok, %{added: ^contents}, _} = VFS.diff(VFS.new(), q)
+    end
+
+    test "a stat whose size is not an integer means unknown: no crash, bytes still counted" do
+      for size <- [nil, :unknown, -1] do
+        q = VFS.Test.Quirky.new(%{"/f" => ["abc"], "/g" => ["de"]}, size: size)
+
+        assert {:ok, contents, _} = VFS.contents(q)
+        assert contents == walk_and_read(q)
+        assert {:ok, ^contents, _} = VFS.contents(q, max_bytes: 5)
+        assert {:error, %VFS.Error{kind: :einval, path: "/g"}} = VFS.contents(q, max_bytes: 4)
+        assert {:ok, %{added: %{}, changed: %{}, removed: []}, _} = VFS.diff(q, q, max_bytes: 10)
+        assert {:error, %VFS.Error{kind: :einval}} = VFS.diff(q, q, max_bytes: 9)
+      end
+    end
+
+    test "a name a backend lists twice is read once and counted once" do
+      q = VFS.Test.Quirky.new(%{"/f" => ["abc"]}, listing: ["f", "f"])
+
+      assert {:ok, %{"/f" => "abc"}, _} = VFS.contents(q, max_bytes: 3, max_files: 1)
+      assert_received {:stream_read, "/f", _}
+      refute_received {:stream_read, "/f", _}
+
+      assert {:ok, %{added: %{"/f" => "abc"}}, _} = VFS.diff(VFS.new(), q, max_files: 1)
+      assert {:ok, %{removed: ["/f"]}, _} = VFS.diff(q, VFS.new(), max_files: 1)
+      # ...but each listing is an entry the walk visited: "/", "/f", "/f".
+      assert {:error, %VFS.Error{kind: :einval}} = VFS.contents(q, max_entries: 2)
+    end
+
+    test "a backend whose stat under-reports size is still bounded by the bytes read" do
+      fs = VFS.Test.UnknownSize.new(%{"/a" => "12345", "/b" => "678"})
+
+      assert {:error, %VFS.Error{kind: :einval}} = VFS.contents(fs, max_bytes: 7)
+      assert {:ok, %{"/a" => "12345", "/b" => "678"}, _} = VFS.contents(fs, max_bytes: 8)
+    end
+
+    test "an endless supply of non-empty files is stopped by :max_files or by :max_bytes" do
+      for fs <- [
+            VFS.Test.InfiniteTree.new(),
+            VFS.new() |> VFS.mount("/inf", VFS.Test.InfiniteTree.new())
+          ],
+          opts <- [[max_files: 5], [max_bytes: 500], [max_files: 0], [max_bytes: 0]] do
+        assert {:ok, {:error, %VFS.Error{kind: :einval}}} =
+                 within_one_second(fn -> VFS.contents(fs, opts) end),
+               "contents/2 with #{inspect(opts)} did not terminate over an infinite tree"
+      end
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: :max_entries bounds the traversal itself
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # `:max_files` counts regular files and `:max_bytes` counts bytes
+  # read, so neither sees a walk that only ever visits directories, and
+  # `:max_bytes` never sees zero-byte files. `:max_entries` counts every
+  # entry the walk yields; it is the one bound that stops any walk that
+  # keeps yielding.
+  describe ":max_entries bounds the traversal" do
+    test "contents/2 returns :einval over every unbounded backend" do
+      for fs <- unbounded_backends() do
+        assert {:ok, {:error, %VFS.Error{kind: :einval, path: "/" <> _}}} =
+                 within_one_second(fn -> VFS.contents(fs, max_entries: 30) end),
+               "contents/2 did not terminate over #{inspect(fs)}"
+      end
+    end
+
+    test "a tree of directories with no files is stopped only by :max_entries" do
+      dirs = VFS.Test.DirsOnly.new()
+
+      assert {:ok, {:error, %VFS.Error{kind: :einval, path: "/" <> _}}} =
+               within_one_second(fn ->
+                 VFS.contents(dirs, max_files: 1, max_bytes: 1, max_entries: 50)
+               end)
+
+      # Pinned, not desired: without :max_entries the other two bounds
+      # never fire, because nothing they count ever appears.
+      assert nil ==
+               within(100, fn -> VFS.contents(dirs, max_files: 1, max_bytes: 1) end)
+    end
+
+    test "endless zero-byte files are stopped by :max_entries or :max_files, not :max_bytes" do
+      empties = VFS.Test.EndlessEmptyFiles.new()
+
+      for opts <- [[max_entries: 20], [max_files: 20]] do
+        assert {:ok, {:error, %VFS.Error{kind: :einval, path: "/" <> _}}} =
+                 within_one_second(fn -> VFS.contents(empties, opts) end)
+      end
+
+      assert nil == within(100, fn -> VFS.contents(empties, max_bytes: 10) end)
+    end
+
+    test "diff/3 returns :einval with an unbounded backend on either side" do
+      mem = VFS.Memory.new(%{"/file" => "x"})
+
+      for fs <- unbounded_backends(), {before, later} <- [{fs, mem}, {mem, fs}, {fs, fs}] do
+        assert {:ok, {:error, %VFS.Error{kind: :einval, path: "/" <> _}}} =
+                 within_one_second(fn -> VFS.diff(before, later, max_entries: 30) end),
+               "diff/3 did not terminate over #{inspect(fs)}"
+      end
+    end
+
+    test "known limitation: a walk that never yields is not stopped by any bound" do
+      # The infinite subtree under /subdir is shadowed by the Memory
+      # mount, so the mount table discards its entries one by one and
+      # the walk runs on without yielding anything to count.
+      # `VFS.walk(fs, "/") |> Enum.take(3)` hangs on the same input;
+      # that is `walk/3`'s behaviour, documented on `contents/2`.
+      fs =
+        VFS.new()
+        |> VFS.mount("/", VFS.Test.InfiniteTree.new())
+        |> VFS.mount("/subdir", VFS.Memory.new())
+
+      # "/subdir", "/" and "/file" are yielded; a fourth entry never is.
+      assert {:ok, {:error, %VFS.Error{kind: :einval, path: "/file"}}} =
+               within_one_second(fn -> VFS.contents(fs, max_entries: 2) end)
+
+      assert nil ==
+               within(100, fn -> VFS.contents(fs, max_entries: 3, max_files: 5, max_bytes: 100) end)
+
+      assert nil == within(100, fn -> fs |> VFS.walk("/") |> Enum.take(3) end)
+    end
+
+    test "diff/3 lists both sides before reading, so :max_bytes alone does not stop it" do
+      inf = VFS.Test.InfiniteTree.new()
+      assert nil == within(100, fn -> VFS.diff(VFS.Memory.new(), inf, max_bytes: 10) end)
+
+      assert {:ok, {:error, %VFS.Error{kind: :einval, path: "/" <> _}}} =
+               within_one_second(fn ->
+                 VFS.diff(VFS.Memory.new(), inf, max_bytes: 10, max_entries: 100)
+               end)
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: diff/3 describes exactly the change from `before` to `later`
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # `added` and `changed` carry the new contents, `removed` is a sorted
+  # list. The defining law: applying a diff to `contents(before)` gives
+  # `contents(later)`. The model diff pins the rest (nothing unchanged
+  # is reported, nothing is reported under the wrong key).
+  describe "diff/3" do
+    property "diff(a, a) is empty" do
+      check all spec <- any_backend_mount_table_spec(), max_runs: 100 do
+        fs = build_any_backend_mount_table(spec)
+        assert {:ok, %{added: %{}, changed: %{}, removed: []}, {_, _}} = VFS.diff(fs, fs)
+      end
+    end
+
+    property "applying diff(a, b) to contents(a) yields contents(b), for any backend" do
+      # Holds even when a backend's stat mis-reports sizes: `changed`
+      # carries the new contents, so a spurious entry is still correct
+      # to apply.
+      check all spec_a <- any_backend_mount_table_spec(),
+                spec_b <- any_backend_mount_table_spec(),
+                max_runs: 200 do
+        a = build_any_backend_mount_table(spec_a)
+        b = build_any_backend_mount_table(spec_b)
+        {:ok, before, _} = VFS.contents(a)
+        {:ok, later, _} = VFS.contents(b)
+
+        assert {:ok, diff, {_a, _b}} = VFS.diff(a, b)
+
+        applied =
+          before |> Map.drop(diff.removed) |> Map.merge(diff.added) |> Map.merge(diff.changed)
+
+        assert applied == later
+        assert diff.removed == Enum.sort(diff.removed)
+        assert Enum.all?(diff.removed, &(is_map_key(before, &1) and not is_map_key(later, &1)))
+        assert Map.keys(diff.added) -- Map.keys(before) == Map.keys(diff.added)
+        assert Map.keys(diff.changed) -- Map.keys(before) == []
+      end
+    end
+
+    property "diff(a, b) is exactly the model diff when stat sizes are accurate" do
+      check all spec_a <- any_backend_mount_table_spec(@honest_backends),
+                spec_b <- any_backend_mount_table_spec(@honest_backends),
+                max_runs: 200 do
+        a = build_any_backend_mount_table(spec_a)
+        b = build_any_backend_mount_table(spec_b)
+
+        assert {:ok, diff, _} = VFS.diff(a, b)
+        assert diff == model_diff(model_contents(spec_a), model_contents(spec_b))
+      end
+    end
+
+    test "sizes are trusted: a stat that mis-reports size makes an unchanged file `changed`" do
+      # The documented price of not reading both sides. UnknownSize says
+      # 0 bytes; Memory says 2. Same contents, different stat sizes.
+      before = VFS.Test.UnknownSize.new(%{"/f" => "ab"})
+      later = VFS.Memory.new(%{"/f" => "ab"})
+
+      assert {:ok, %{added: %{}, changed: %{"/f" => "ab"}, removed: []}, _} =
+               VFS.diff(before, later)
+    end
+
+    test "reports added, changed (new contents only) and removed; directories are not reported" do
+      before = VFS.Memory.new(%{"/a.txt" => "1", "/old.txt" => "x", "/same" => "s", "/len" => "ab"})
+      {:ok, before} = VFS.mkdir(before, "/gone-dir")
+
+      later =
+        VFS.Memory.new(%{"/a.txt" => "2", "/report.txt" => "ok", "/same" => "s", "/len" => "abc"})
+
+      {:ok, later} = VFS.mkdir(later, "/new-dir")
+
+      assert {:ok, diff, {^before, ^later}} = VFS.diff(before, later)
+
+      assert diff == %{
+               added: %{"/report.txt" => "ok"},
+               changed: %{"/a.txt" => "2", "/len" => "abc"},
+               removed: ["/old.txt"]
+             }
+    end
+
+    test "different stat sizes mean changed without reading the old side" do
+      # `before` cannot be read at all, so a read of it would fail the call.
+      before = VFS.Test.UnreadableDir.new()
+      later = VFS.Memory.new(%{"/ok" => "now longer"})
+      assert {:ok, %{changed: %{"/ok" => "now longer"}}, _} = VFS.diff(before, later)
+    end
+
+    test "a removed file is never read" do
+      before = VFS.Test.UnreadableDir.new()
+      assert {:ok, %{added: %{}, changed: %{}, removed: ["/ok"]}, _} = VFS.diff(before, VFS.new())
+    end
+
+    test "an error reading either side fails the whole call with that error" do
+      unreadable = VFS.Test.UnreadableDir.new()
+      same_size = VFS.Memory.new(%{"/ok" => ""})
+
+      # later side: every file of `later` is read
+      assert {:error, %VFS.Error{kind: :enotsup, path: "/ok"}} = VFS.diff(VFS.new(), unreadable)
+      # before side: equal sizes force a read of the old file
+      assert {:error, %VFS.Error{kind: :enotsup, path: "/ok"}} = VFS.diff(unreadable, same_size)
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # KNOWN LIMITATION (pinned): an unlistable directory is absent
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # The default `walk/3` skips a subtree whose `readdir/2` fails, without
+  # an error. `contents/2` and `diff/3` cover what `walk/3` can list, so
+  # the files under such a directory are missing from `contents/2` and,
+  # in a `diff/3`, show up as removed or not at all. Both `@doc`s say so.
+  # Surfacing the error is a change to `walk/3`'s contract; these tests
+  # pin today's behaviour so that change is made on purpose.
+  describe "known limitation: a directory whose readdir fails is skipped, not reported" do
+    setup do
+      before = VFS.Memory.new(%{"/pub" => "p", "/secret/k" => "old"})
+      later = VFS.Memory.new(%{"/pub" => "p", "/secret/k" => "new", "/secret/planted" => "!"})
+      {:ok, before: before, later: later}
+    end
+
+    test "contents/2 omits the files under it and still succeeds", %{later: later} do
+      denied = VFS.Test.DeniedDir.new(later, ["/secret"])
+      assert {:ok, %{"/pub" => "p"} = contents, _} = VFS.contents(denied)
+      assert map_size(contents) == 1
+      # The files are there and readable by name.
+      assert {:ok, "new", _} = VFS.read_file(denied, "/secret/k")
+    end
+
+    test "diff/3: denied on the later side, its files read as removed", %{
+      before: before,
+      later: later
+    } do
+      denied = VFS.Test.DeniedDir.new(later, ["/secret"])
+
+      assert {:ok, %{added: %{}, changed: %{}, removed: ["/secret/k"]}, _} =
+               VFS.diff(before, denied)
+    end
+
+    test "diff/3: denied on both sides, a change and an addition are not seen at all", %{
+      before: before,
+      later: later
+    } do
+      assert {:ok, %{added: %{}, changed: %{}, removed: []}, _} =
+               VFS.diff(
+                 VFS.Test.DeniedDir.new(before, ["/secret"]),
+                 VFS.Test.DeniedDir.new(later, ["/secret"])
+               )
+    end
+  end
+
+  describe "diff/3 bounds" do
+    test "diff(fs, fs) reads every file twice, and both reads count against :max_bytes" do
+      m = VFS.Memory.new(%{"/p" => "x"})
+      assert {:error, %VFS.Error{kind: :einval, path: "/p"}} = VFS.diff(m, m, max_bytes: 1)
+      assert {:ok, %{added: %{}, changed: %{}, removed: []}, _} = VFS.diff(m, m, max_bytes: 2)
+    end
+
+    property ":max_bytes is exact across both sides: one under fails, the total and one over pass" do
+      check all files <- shadowable_file_seed(),
+                edits <- list_of(member_of([:keep, :same_size, :grow, :remove]), length: 8),
+                added <- member_of([%{}, %{"/new" => "nn"}]),
+                backend_a <- member_of(@honest_backends),
+                backend_b <- member_of(@honest_backends),
+                max_runs: 200 do
+        later_files =
+          files
+          |> Enum.zip(edits)
+          |> Enum.flat_map(fn
+            {{path, bin}, :keep} -> [{path, bin}]
+            {{path, bin}, :same_size} -> [{path, String.duplicate("z", byte_size(bin))}]
+            {{path, bin}, :grow} -> [{path, bin <> "+"}]
+            {_, :remove} -> []
+          end)
+          |> Map.new()
+          |> Map.merge(added)
+
+        before = build_backend(backend_a, files)
+        later = build_backend(backend_b, later_files)
+
+        # Every byte of `later`, plus `before`'s copy of each file that
+        # kept its size (kept or edited in place).
+        total =
+          total_bytes(later_files) +
+            total_bytes(
+              Map.filter(files, fn {path, bin} ->
+                is_map_key(later_files, path) and byte_size(later_files[path]) == byte_size(bin)
+              end)
+            )
+
+        expected = model_diff(files, later_files)
+
+        assert {:ok, ^expected, _} = VFS.diff(before, later, max_bytes: total)
+        assert {:ok, ^expected, _} = VFS.diff(before, later, max_bytes: total + 1)
+
+        if total > 0 do
+          assert {:error, %VFS.Error{kind: :einval}} =
+                   VFS.diff(before, later, max_bytes: total - 1)
+        end
+      end
+    end
+
+    property "succeeds iff both sides fit :max_entries and :max_files, and the bytes read fit :max_bytes" do
+      check all spec_a <- any_backend_mount_table_spec(@honest_backends),
+                spec_b <- any_backend_mount_table_spec(@honest_backends),
+                max_entries <- one_of([constant(:infinity), integer(0..25)]),
+                max_files <- one_of([constant(:infinity), integer(0..12)]),
+                max_bytes <- one_of([constant(:infinity), integer(0..60)]),
+                max_runs: 300 do
+        a = build_any_backend_mount_table(spec_a)
+        b = build_any_backend_mount_table(spec_b)
+        before = model_contents(spec_a)
+        later = model_contents(spec_b)
+
+        # Every file of `later` is read; a file of `before` is read only
+        # when `later` has the same path at the same stat size.
+        bytes_read =
+          total_bytes(later) +
+            (before
+             |> Map.take(Map.keys(later))
+             |> Enum.filter(fn {path, _} -> stat_size(a, path) == stat_size(b, path) end)
+             |> Map.new()
+             |> total_bytes())
+
+        opts = [max_entries: max_entries, max_files: max_files, max_bytes: max_bytes]
+
+        fits? =
+          within?(entry_count(a), max_entries) and within?(entry_count(b), max_entries) and
+            within?(map_size(before), max_files) and within?(map_size(later), max_files) and
+            within?(bytes_read, max_bytes)
+
+        case VFS.diff(a, b, opts) do
+          {:ok, diff, _} ->
+            assert fits?, "bounds #{inspect(opts)} were ignored"
+            assert diff == model_diff(before, later)
+
+          {:error, %VFS.Error{kind: :einval, path: path}} ->
+            refute fits?, "bounds #{inspect(opts)} fired early"
+            assert is_binary(path)
+        end
+      end
+    end
+
+    test "an unbounded backend on either side terminates under :max_files" do
+      inf = VFS.Test.InfiniteTree.new()
+      mem = VFS.Memory.new(%{"/file" => "x"})
+
+      for {before, later} <- [{inf, inf}, {inf, mem}, {mem, inf}] do
+        assert {:ok, {:error, %VFS.Error{kind: :einval}}} =
+                 within_one_second(fn -> VFS.diff(before, later, max_files: 4) end)
+      end
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: contents/2 and diff/3 options are validated, never crash
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # Bounds arrive from runtime config and LLM tool calls. A malformed
+  # bound must be `:einval` — a typo'd key or a negative limit that is
+  # quietly treated as "unbounded" is the silent wrong answer.
+  describe "adversarial inputs: contents/2 and diff/3 options" do
+    setup do
+      {:ok, fs: VFS.new() |> VFS.mount("/", VFS.Memory.new(%{"/a" => "1", "/b/c" => "22"}))}
+    end
+
+    property "any malformed options value is :einval with no path", %{fs: fs} do
+      check all opts <- malformed_bound_opts(), max_runs: 300 do
+        assert {:error, %VFS.Error{kind: :einval, path: nil}} = VFS.contents(fs, opts)
+        assert {:error, %VFS.Error{kind: :einval, path: nil}} = VFS.diff(fs, fs, opts)
+      end
+    end
+
+    test "a repeated key is :einval, whichever value comes first", %{fs: fs} do
+      for opts <- [
+            [max_files: 100, max_files: 0],
+            [max_files: 0, max_files: 100],
+            [max_bytes: 5, max_entries: 5, max_bytes: 5]
+          ] do
+        assert {:error, %VFS.Error{kind: :einval, path: nil}} = VFS.contents(fs, opts)
+        assert {:error, %VFS.Error{kind: :einval, path: nil}} = VFS.diff(fs, fs, opts)
+      end
+    end
+
+    property "any well-formed bounds either succeed or fail :einval", %{fs: fs} do
+      check all opts <- well_formed_bound_opts(), max_runs: 200 do
+        assert match?({:ok, %{}, _}, VFS.contents(fs, opts)) or
+                 match?({:error, %VFS.Error{kind: :einval}}, VFS.contents(fs, opts))
+
+        assert match?({:ok, %{}, {_, _}}, VFS.diff(fs, fs, opts)) or
+                 match?({:error, %VFS.Error{kind: :einval}}, VFS.diff(fs, fs, opts))
+      end
+    end
+  end
+
+  defp malformed_bound_opts do
+    bad_value =
+      one_of([
+        integer(-1000..-1),
+        float(),
+        binary(max_length: 4),
+        constant(nil),
+        constant(:unbounded),
+        list_of(integer(), max_length: 2),
+        tuple({integer(), integer()})
+      ])
+
+    key = member_of([:max_files, :max_bytes, :max_entries])
+    good_pair = tuple({key, one_of([integer(0..100), constant(:infinity)])})
+
+    one_of([
+      # not a keyword list at all
+      one_of([
+        integer(),
+        binary(),
+        atom(:alphanumeric),
+        map_of(key, integer(0..9), max_length: 2),
+        constant(nil)
+      ]),
+      list_of(one_of([integer(), binary(), tuple({binary(), integer()})]), min_length: 1),
+      # a known key with a bad value, anywhere among good pairs (a later
+      # duplicate key must not hide behind an earlier valid one)
+      bind(tuple({list_of(good_pair, max_length: 2), key, bad_value}), fn {good, k, v} ->
+        member_of([[{k, v} | good], good ++ [{k, v}]])
+      end),
+      # a key given twice, both values valid
+      bind(tuple({good_pair, list_of(good_pair, max_length: 2)}), fn {{k, _} = pair, rest} ->
+        member_of([[pair, {k, 1} | rest], [pair | rest] ++ [{k, :infinity}]])
+      end),
+      # an unknown key (a typo must not read as "unbounded")
+      bind(list_of(good_pair, max_length: 2), fn good ->
+        map(member_of([:max_byte, :maxbytes, :limit, :max_depth]), &[{&1, 1} | good])
+      end)
+    ])
+  end
+
+  defp well_formed_bound_opts do
+    list_of(
+      tuple({
+        member_of([:max_files, :max_bytes, :max_entries]),
+        one_of([integer(0..10), constant(:infinity)])
+      }),
+      max_length: 3
+    )
+    |> map(&Enum.uniq_by(&1, fn {key, _} -> key end))
+  end
+
+  # Every backend in test/support whose walk never ends: endless files
+  # with bytes, an endless listing, directories only, endless empty files.
+  defp unbounded_backends do
+    [
+      VFS.Test.InfiniteTree.new(),
+      VFS.Test.LazyDir.new(),
+      VFS.Test.DirsOnly.new(),
+      VFS.Test.EndlessEmptyFiles.new(),
+      VFS.new() |> VFS.mount("/deep", VFS.Test.DirsOnly.new())
+    ]
+  end
+
+  defp entry_count(fs), do: fs |> VFS.walk("/", include_dirs: true) |> Enum.count()
+
+  defp walk_and_read(fs) do
+    for {path, %VFS.Stat{type: :regular}} <- VFS.walk(fs, "/"), into: %{} do
+      {:ok, bin, _} = VFS.read_file(fs, path)
+      {path, bin}
+    end
+  end
+
+  # `nil` when `fun` is still running after `ms`.
+  defp within(ms, fun) do
+    task = Task.async(fun)
+    Task.yield(task, ms) || Task.shutdown(task, :brutal_kill)
+  end
+
+  defp within_one_second(fun), do: within(1_000, fun)
+
+  defp within?(_n, :infinity), do: true
+  defp within?(n, max), do: n <= max
+
+  defp total_bytes(contents) do
+    contents |> Map.values() |> Enum.map(&byte_size/1) |> Enum.sum()
+  end
+
+  defp stat_size(fs, path) do
+    {:ok, %VFS.Stat{size: size}, _} = VFS.stat(fs, path)
+    size
+  end
+
+  defp model_diff(before, later) do
+    %{
+      added: Map.drop(later, Map.keys(before)),
+      changed:
+        Map.filter(later, fn {path, bin} -> is_map_key(before, path) and before[path] != bin end),
+      removed: before |> Map.drop(Map.keys(later)) |> Map.keys() |> Enum.sort()
+    }
+  end
+
+  # The read-reachable files of a mount-table spec, computed without the
+  # library's walk: a file belongs to the namespace iff the longest
+  # mountpoint that prefixes its full path is the mount that holds it.
+  defp model_contents(spec) do
+    mountpoints = Enum.map(spec, &elem(&1, 0))
+
+    for {mp, files, _backend} <- spec,
+        {sub, bin} <- files,
+        full = VFS.Path.join(mp, String.trim_leading(sub, "/")),
+        owner(mountpoints, full) == mp,
+        into: %{},
+        do: {full, bin}
+  end
+
+  defp owner(mountpoints, path) do
+    mountpoints
+    |> Enum.filter(&match?({:ok, _}, VFS.Path.relative_to(path, &1)))
+    |> Enum.max_by(&byte_size/1)
+  end
+
+  defp any_backend_mount_table_spec(backends \\ [:unknown_size | @honest_backends]) do
+    list_of(
+      tuple({
+        member_of(["/", "/a", "/b", "/a/sub", "/x/y/z"]),
+        shadowable_file_seed(),
+        member_of(backends)
+      }),
+      min_length: 1,
+      max_length: 4
+    )
+    |> map(&Enum.uniq_by(&1, fn {mp, _, _} -> mp end))
+  end
+
+  # Includes paths under `/a` and `/sub` so a `/` or `/a` mount really
+  # does hold files that a longer mount shadows, and a small content
+  # alphabet so two independent seeds often agree, differ at equal
+  # size, and differ in size.
+  defp shadowable_file_seed do
+    list_of(
+      tuple({
+        member_of(["/p", "/q", "/r/s", "/t/u/v", "/a/p", "/a/sub/q", "/sub/q", "/b"]),
+        member_of(["", "x", "y", "xx", "yy", "xyz", <<0, 255>>])
+      }),
+      max_length: 5
+    )
+    |> map(&Enum.uniq_by(&1, fn {p, _} -> p end))
+    |> map(&Map.new/1)
+    |> map(&drop_conflicts/1)
+  end
+
+  defp build_any_backend_mount_table(spec) do
+    Enum.reduce(spec, VFS.new(), fn {mp, files, backend}, vfs ->
+      VFS.mount(vfs, mp, build_backend(backend, files))
+    end)
+  end
+
+  defp build_backend(:memory, files), do: VFS.Memory.new(files)
+  defp build_backend(:lazy_fake, files), do: VFS.Test.LazyFake.new(files)
+  defp build_backend(:git_fake, files), do: VFS.Test.GitFake.commit(files)
+  defp build_backend(:app_service, files), do: VFS.Test.AppService.new(files)
+  defp build_backend(:unknown_size, files), do: VFS.Test.UnknownSize.new(files)
 
   defp maybe_byte_range do
     one_of([
@@ -1099,12 +2859,389 @@ defmodule VFS.ContractsTest do
     ])
   end
 
+  # Everything `VFS.Memory.new/1` must refuse: every term that is not a
+  # plain map — structs included (maps underneath, but never a seed).
+  # None of these implements VFS.Mountable.
+  defp non_plain_map_term do
+    one_of([
+      filter(term(), &(not is_map(&1))),
+      constant(nil),
+      constant([]),
+      list_of({string(:printable, max_length: 10), binary(max_length: 10)}, max_length: 3),
+      keyword_of(binary(max_length: 10)),
+      tuple({string(:printable, max_length: 10), binary(max_length: 10)}),
+      bitstring(max_length: 40),
+      list_of(one_of([term(), map_of(term(), term(), max_length: 2)]), max_length: 3),
+      member_of([
+        self(),
+        make_ref(),
+        hd(Port.list()),
+        fn -> :ok end,
+        &VFS.Memory.new/1,
+        <<1::3>>,
+        [1 | 2],
+        [{"/a", "x"} | :tail],
+        {%{"/a" => "x"}, [%{}]},
+        Stream.map([{"/a", "x"}], & &1),
+        MapSet.new(),
+        MapSet.new([{"/a", "x"}]),
+        1..3,
+        %URI{},
+        ~D[2026-01-01],
+        %VFS.Test.LoudInspect{}
+      ])
+    ])
+  end
+
+  # Printable strings, plus raw bytes: non-UTF-8 sequences and NULs are
+  # what a path from a network response or a tool call can contain.
+  defp relative_path do
+    one_of([
+      string(:printable, max_length: 40),
+      binary(max_length: 40),
+      map(binary(max_length: 20), &("a" <> <<0>> <> &1)),
+      map(binary(max_length: 20), &(<<255, 254>> <> &1))
+    ])
+    |> filter(&(not String.starts_with?(&1, "/")))
+  end
+
+  defp secret do
+    map(string(:alphanumeric, min_length: 8, max_length: 40), &("sk-live-" <> &1))
+  end
+
+  # Every way a secret-bearing value can sit in an argument that
+  # `VFS.Memory.new/1` rejects: wrong container, wrong value type,
+  # relative path, file/directory conflict, root as a file — and, for a
+  # seed value or a non-path seed key, the secret buried at any depth
+  # (a decoded JSON object passed as file contents is the realistic one).
+  defp bad_seed(path, secret) do
+    one_of([
+      member_of([
+        [{path, secret}],
+        [{path, secret} | secret],
+        [secret],
+        [{String.to_atom(secret), secret}],
+        {path, secret},
+        secret,
+        MapSet.new([{path, secret}]),
+        %{path => String.to_charlist(secret)},
+        %{path => String.to_atom(secret)},
+        %{:env => secret},
+        %{".env" => secret},
+        %{"" => secret},
+        %{"/" => secret},
+        %{"/a" => secret, "/a/b" => secret}
+      ]),
+      map(secret_container(secret), &%{path => &1}),
+      map(secret_container(secret), &%{&1 => "x"}),
+      map(secret_container(secret), &%{&1 => secret}),
+      map(secret_container(secret), &[{path, &1}])
+    ])
+  end
+
+  # A non-binary, non-atom term holding the secret as a map KEY, an atom
+  # (as key or value), or a binary, wrapped in 0..3 more containers.
+  defp secret_container(secret) do
+    atom = String.to_atom(secret)
+
+    leaf =
+      member_of([
+        %{secret => 1},
+        %{atom => 1},
+        %{1 => secret},
+        %{1 => atom},
+        %{%{secret => 1} => 2},
+        [secret],
+        [atom],
+        {secret, atom}
+      ])
+
+    bind(integer(0..3), &wrapped(leaf, &1))
+  end
+
+  defp wrapped(gen, 0), do: gen
+
+  defp wrapped(gen, depth) do
+    gen
+    |> bind(&member_of([%{"k" => &1}, %{&1 => "v"}, %{&1 => &1}, [&1], {:ok, &1}]))
+    |> wrapped(depth - 1)
+  end
+
+  # Arguments whose naive `inspect/1` is enormous, in every position a
+  # message might render: top level, map key, map value, list element.
+  defp oversized_argument do
+    loud = %VFS.Test.LoudInspect{}
+    big = String.duplicate("s", 100_000)
+
+    member_of([
+      loud,
+      [loud],
+      [{"/a", loud}],
+      {loud, loud},
+      %{loud => "x"},
+      %{"/a" => loud},
+      %{"/a" => List.duplicate(big, 50)},
+      %{{loud, big} => "x"},
+      %{"/a" => %{loud => big}},
+      %{big => "x"},
+      %{String.to_atom(String.duplicate("a", 255)) => "x"},
+      List.duplicate({big, big}, 100),
+      Map.new(1..100, &{String.duplicate("k", 10_000) <> "#{&1}", &1}),
+      Map.new(1..100, &{"rel/" <> String.duplicate("k", 10_000) <> "#{&1}", "x"}),
+      big,
+      String.to_atom(String.duplicate("a", 255))
+    ])
+  end
+
   defp ancestors_of("/"), do: []
 
   defp ancestors_of(path) do
     case VFS.Path.dirname(path) do
       "/" -> []
       parent -> [parent | ancestors_of(parent)]
+    end
+  end
+
+  # ── op-agreement helpers ──
+
+  # Mountpoints and seed paths chosen to collide: seed files land on
+  # paths that deeper mounts turn into synthetic directories (`/x` as a
+  # file in the root backend under a mount at `/x/y`), sibling names
+  # share a string prefix without being path-prefixes (`/xy` vs `/x`),
+  # multi-byte names put character count and byte length at odds
+  # (`/日日/a` vs `/abcde`), and tables with and without a root mount
+  # both occur.
+  #
+  # A mount's backend is a writable `VFS.Memory`, a read-only
+  # `VFS.Test.GitFake`, or a nested mount table — so a synthetic
+  # directory can sit in the outer table (above a nested one), in the
+  # inner table, or under a covering mount that refuses every write.
+  @colliding_mountpoints ["/", "/a", "/a/sub", "/x/y", "/x/y/z", "/xy/z", "/日日/a", "/abcde"]
+
+  defp colliding_mount_table_spec do
+    colliding_mounts(
+      frequency([
+        {5, colliding_seed()},
+        {2, map(colliding_seed(), &{:read_only, &1})},
+        {2, map(colliding_mounts(colliding_leaf(), 3), &{:nested, &1})}
+      ]),
+      4
+    )
+  end
+
+  defp colliding_leaf do
+    frequency([{3, colliding_seed()}, {1, map(colliding_seed(), &{:read_only, &1})}])
+  end
+
+  defp colliding_mounts(backend_gen, max_length) do
+    list_of(tuple({member_of(@colliding_mountpoints), backend_gen}),
+      min_length: 1,
+      max_length: max_length
+    )
+    |> map(&Enum.uniq_by(&1, fn {mp, _} -> mp end))
+  end
+
+  defp colliding_seed do
+    list_of(
+      tuple({
+        member_of(
+          ["/a", "/x", "/x/y", "/x/f", "/xy", "/sub", "/y", "/y/k", "/z/k", "/p"] ++
+            ["/日日", "/日/k", "/abcde"]
+        ),
+        binary(max_length: 4)
+      }),
+      max_length: 4
+    )
+    |> map(&Enum.uniq_by(&1, fn {p, _} -> p end))
+    |> map(&Map.new/1)
+    |> map(&drop_conflicts/1)
+  end
+
+  defp build_colliding_table(spec) do
+    Enum.reduce(spec, VFS.new(), fn {mp, backend}, vfs ->
+      VFS.mount(vfs, mp, colliding_backend(backend))
+    end)
+  end
+
+  defp colliding_backend({:nested, spec}), do: build_colliding_table(spec)
+  defp colliding_backend({:read_only, seed}), do: VFS.Test.GitFake.commit(seed)
+  defp colliding_backend(seed) when is_map(seed), do: VFS.Memory.new(seed)
+
+  # Every path the table could have an opinion about: mountpoints (at
+  # every nesting level), every seeded file in the user's namespace, all
+  # their ancestors, the root, and one name that exists nowhere.
+  defp candidate_paths(spec) do
+    seeded = backend_paths(spec)
+
+    (["/", "/nope"] ++ seeded ++ Enum.flat_map(seeded, &ancestors_of/1))
+    |> Enum.uniq()
+    |> Enum.sort()
+  end
+
+  defp backend_paths({:read_only, seed}), do: backend_paths(seed)
+  defp backend_paths({:nested, spec}), do: backend_paths(spec)
+  defp backend_paths(seed) when is_map(seed), do: ["/" | Map.keys(seed)]
+
+  defp backend_paths(spec) when is_list(spec) do
+    for {mp, backend} <- spec, sub <- backend_paths(backend), do: VFS.Path.normalize(mp <> sub)
+  end
+
+  # Model of who answers a mutation at a directory `path`, written
+  # against the spec rather than the mount table: `:table` when a mount
+  # sits below the path at the level routing reaches (a synthetic
+  # directory — the mount table itself refuses), otherwise the kind of
+  # backend longest-prefix routing lands on.
+  defp directory_owner(spec, path) do
+    below? = Enum.any?(spec, fn {mp, _} -> mp != path and under?(mp, path) end)
+
+    covering =
+      spec
+      |> Enum.filter(fn {mp, _} -> mp == path or under?(path, mp) end)
+      |> Enum.max_by(fn {mp, _} -> byte_size(mp) end, fn -> nil end)
+
+    case {below?, covering} do
+      {true, _} -> :table
+      {false, {mp, {:nested, inner}}} -> directory_owner(inner, strip_mount(path, mp))
+      {false, {_mp, {:read_only, _}}} -> :read_only
+      {false, {_mp, seed}} when is_map(seed) -> :writable
+    end
+  end
+
+  defp under?(_path, "/"), do: true
+  defp under?(path, ancestor), do: String.starts_with?(path, ancestor <> "/")
+
+  defp strip_mount(path, "/"), do: path
+  defp strip_mount(path, mp) when path == mp, do: "/"
+  defp strip_mount(path, mp), do: String.replace_prefix(path, mp, "")
+
+  defp namespace_op(paths) do
+    one_of([
+      tuple({constant(:write_file), member_of(paths), constant([])}),
+      tuple({constant(:mkdir), member_of(paths), member_of([[], [parents: true]])}),
+      tuple({constant(:rm), member_of(paths), member_of([[], [recursive: true]])})
+    ])
+  end
+
+  defp apply_namespace_op(fs, {:write_file, path, _opts}), do: VFS.write_file(fs, path, "w")
+  defp apply_namespace_op(fs, {:mkdir, path, opts}), do: VFS.mkdir(fs, path, opts)
+  defp apply_namespace_op(fs, {:rm, path, opts}), do: VFS.rm(fs, path, opts)
+
+  # The kind of a tagged result, or `{:raised, exception module}`.
+  defp tagged_kind(fun) do
+    kind_of(fun.())
+  rescue
+    e -> {:raised, e.__struct__}
+  end
+
+  defp odd_flag, do: frequency([{2, member_of([false, nil, true])}, {1, term()}])
+
+  # Things that turn up where a keyword list was expected.
+  defp odd_opts do
+    one_of([
+      term(),
+      list_of(term(), max_length: 3),
+      list_of(tuple({member_of([:recursive, :parents, :other]), term()}), max_length: 3),
+      member_of([nil, %{}, %{recursive: true}, "recursive", :recursive, [[]], [:recursive]]),
+      constant([{:recursive, true} | :improper]),
+      # An option the op reads, in a list that is not a keyword list.
+      bind(
+        tuple({member_of([:parents, :recursive]), odd_flag(), list_of(term(), max_length: 2)}),
+        fn
+          {key, value, junk} ->
+            member_of([[{key, value} | junk], junk ++ [{key, value}], [{key, value} | :improper]])
+        end
+      )
+    ])
+  end
+
+  defp walked_files(fs) do
+    fs |> VFS.walk("/") |> Enum.map(&elem(&1, 0)) |> MapSet.new()
+  end
+
+  defp kind_of({:error, %VFS.Error{kind: kind}}), do: kind
+  defp kind_of(ok) when elem(ok, 0) == :ok, do: :ok
+
+  defp assert_ops_agree(fs, path, walked, spec, ops) do
+    context = %{mount_table: spec, ops_so_far: ops}
+
+    observed = %{
+      exists?: fs |> VFS.exists?(path) |> elem(0),
+      readdir: kind_of(VFS.readdir(fs, path)),
+      stream_read: kind_of(VFS.stream_read(fs, path)),
+      read_file: kind_of(VFS.read_file(fs, path)),
+      walked?: MapSet.member?(walked, path)
+    }
+
+    {type, expected} =
+      case VFS.stat(fs, path) do
+        {:ok, %VFS.Stat{type: :directory}, _} ->
+          {:directory,
+           %{exists?: true, readdir: :ok, stream_read: :eisdir, read_file: :eisdir, walked?: false}}
+
+        {:ok, %VFS.Stat{type: :regular}, _} ->
+          {:regular,
+           %{exists?: true, readdir: :enotdir, stream_read: :ok, read_file: :ok, walked?: true}}
+
+        {:error, %VFS.Error{kind: :enoent}} ->
+          {:enoent,
+           %{
+             exists?: false,
+             readdir: :enoent,
+             stream_read: :enoent,
+             read_file: :enoent,
+             walked?: false
+           }}
+      end
+
+    assert observed == expected, """
+    stat(#{inspect(path)}) says #{inspect(type)} but the other ops disagree.
+    expected: #{inspect(expected)}
+    observed: #{inspect(observed)}
+    context: #{inspect(context, pretty: true)}
+    """
+
+    # Mutations must refuse a directory the same way a backend would —
+    # and a synthetic directory is the mount table's to refuse, even
+    # where the covering mount is read-only and would have said :erofs.
+    if type == :directory do
+      mutations = %{
+        write_file: kind_of(VFS.write_file(fs, path, "boom")),
+        mkdir: kind_of(VFS.mkdir(fs, path)),
+        mkdir_p: kind_of(VFS.mkdir(fs, path, parents: true)),
+        rm: kind_of(VFS.rm(fs, path))
+      }
+
+      owner = directory_owner(spec, path)
+
+      expected =
+        case owner do
+          :read_only -> %{write_file: :erofs, mkdir: :erofs, mkdir_p: :erofs, rm: :erofs}
+          _ -> %{write_file: :eisdir, mkdir: :eexist, mkdir_p: :ok, rm: :eisdir}
+        end
+
+      assert mutations == expected, """
+      #{inspect(path)} is a directory answered by #{inspect(owner)}, but mutations said:
+      #{inspect(mutations)}
+      context: #{inspect(context, pretty: true)}
+      """
+
+      if owner == :table do
+        assert kind_of(VFS.rm(fs, path, recursive: true)) == :exdev,
+               "rm recursive: true crossed a mount boundary at #{inspect(path)}: #{inspect(context)}"
+      end
+    end
+  end
+
+  # The namespace is a tree: every ancestor of a readable file is a
+  # directory, so no path is a file and a directory at once.
+  defp assert_namespace_is_a_tree(fs, spec, ops) do
+    for file <- walked_files(fs), ancestor <- ["/" | ancestors_of(file)] do
+      assert {:ok, %VFS.Stat{type: :directory}, _} = VFS.stat(fs, ancestor),
+             """
+             #{inspect(file)} is readable, but its ancestor #{inspect(ancestor)} is not a directory.
+             mount table: #{inspect(spec, pretty: true)}
+             ops so far:  #{inspect(Enum.reverse(ops), pretty: true)}
+             """
     end
   end
 
@@ -1168,13 +3305,220 @@ defmodule VFS.ContractsTest do
     paths -- bad
   end
 
+  defp absolute?(path), do: is_binary(path) and String.starts_with?(path, "/")
+
+  # "/x" is a directory in both only because of the mount at "/x/y".
+  defp synthetic_mounts(root?) do
+    fs = if root?, do: VFS.mount(VFS.new(), "/", VFS.Memory.new()), else: VFS.new()
+    VFS.mount(fs, "/x/y", VFS.Memory.new())
+  end
+
+  defp rename_start(:bare), do: VFS.Memory.new()
+
+  defp rename_start(mounts),
+    do: Enum.reduce(mounts, VFS.new(), &VFS.mount(&2, &1, VFS.Memory.new()))
+
+  # What a write does, on a plain map of path => bytes. `mounts` is the
+  # list of mountpoints, each a VFS.Memory, or :bare for a VFS.Memory used
+  # directly. Written from the published contract, sharing no code with
+  # the dispatcher: a mountpoint and every path above one is a directory.
+  defp model_write(model, mounts, path, bytes) do
+    cond do
+      model_directory?(model, mounts, path) -> {:error, :eisdir}
+      model_owner(mounts, path) == nil -> {:error, :enoent}
+      model_ancestor_file?(model, path) -> {:error, :enotdir}
+      true -> {:ok, Map.put(model, path, bytes)}
+    end
+  end
+
+  # rename/3's contract on the same map: the source is checked first, a
+  # rename onto itself changes nothing, a directory at the target is
+  # :eisdir whatever the mounts, then the two paths must share a mount,
+  # then the target is checked as a write would check it.
+  defp model_rename(model, mounts, from, to) do
+    case Map.fetch(model, from) do
+      {:ok, _} when from == to ->
+        {:ok, model}
+
+      {:ok, bytes} ->
+        cond do
+          model_directory?(model, mounts, to) ->
+            {:error, :eisdir}
+
+          model_owner(mounts, from) != model_owner(mounts, to) ->
+            {:error, :exdev}
+
+          true ->
+            with {:ok, model} <- model_write(model, mounts, to, bytes),
+                 do: {:ok, Map.delete(model, from)}
+        end
+
+      :error ->
+        if model_directory?(model, mounts, from), do: {:error, :eisdir}, else: {:error, :enoent}
+    end
+  end
+
+  # The longest mountpoint at or above `path`; nil when no mount owns it.
+  defp model_owner(:bare, _path), do: :bare
+
+  defp model_owner(mounts, path) do
+    mounts
+    |> Enum.filter(&model_at_or_under?(path, &1))
+    |> Enum.max_by(&byte_size/1, fn -> nil end)
+  end
+
+  defp model_at_or_under?(_path, "/"), do: true
+  defp model_at_or_under?(path, dir), do: path == dir or String.starts_with?(path, dir <> "/")
+
+  # A directory because files lie below it, or because a mount is at it
+  # or below it (the synthetic case).
+  defp model_directory?(model, mounts, path) do
+    model_dir?(model, path) or
+      (mounts != :bare and Enum.any?(mounts, &model_at_or_under?(&1, path)))
+  end
+
+  defp model_dir?(model, path) do
+    Enum.any?(Map.keys(model), &String.starts_with?(&1, path <> "/"))
+  end
+
+  defp model_ancestor_file?(model, path) do
+    Enum.any?(Map.keys(model), &String.starts_with?(path, &1 <> "/"))
+  end
+
+  # ── directory-index helpers ──
+
+  defp index_seed do
+    list_of(tuple({member_of(@index_paths), binary(max_length: 4)}), max_length: 6)
+    |> map(&Enum.uniq_by(&1, fn {p, _} -> p end))
+    |> map(&Map.new/1)
+    |> map(&drop_conflicts/1)
+  end
+
+  defp index_op do
+    one_of([
+      tuple({constant(:write), member_of(@index_paths)}),
+      tuple({constant(:rm), member_of(["/" | @index_paths]), boolean()}),
+      tuple({constant(:mkdir), member_of(@index_paths), boolean()})
+    ])
+  end
+
+  defp apply_index_op(mem, {:write, path}), do: VFS.Mountable.write_file(mem, path, "x", [])
+  defp apply_index_op(mem, {:rm, path, rec?}), do: VFS.Mountable.rm(mem, path, recursive: rec?)
+  defp apply_index_op(mem, {:mkdir, path, p?}), do: VFS.Mountable.mkdir(mem, path, parents: p?)
+
+  # The index a full scan would give: every file and explicit directory
+  # names itself in its parent, and so does each ancestor.
+  defp scan_index(%VFS.Memory{tree: tree, dirs: dirs}) do
+    for path <- Map.keys(tree) ++ MapSet.to_list(dirs),
+        {parent, name} <- parent_links(path),
+        reduce: %{} do
+      acc -> Map.update(acc, parent, %{name => []}, &Map.put(&1, name, []))
+    end
+  end
+
+  defp parent_links("/"), do: []
+
+  defp parent_links(path) do
+    parent = VFS.Path.dirname(path)
+    [{parent, VFS.Path.basename(path)} | parent_links(parent)]
+  end
+
+  defp observe(mem, path) do
+    {exists?, _} = VFS.Mountable.exists?(mem, path)
+
+    stat =
+      case VFS.Mountable.stat(mem, path) do
+        {:ok, stat, _} -> {:ok, stat}
+        {:error, %VFS.Error{kind: kind}} -> {:error, kind}
+      end
+
+    names =
+      case VFS.Mountable.readdir(mem, path) do
+        {:ok, names, _} -> {:ok, names}
+        {:error, %VFS.Error{kind: kind}} -> {:error, kind}
+      end
+
+    {exists?, stat, names}
+  end
+
+  defp hostile_key do
+    one_of([
+      member_of([
+        "",
+        "/",
+        "//",
+        "a",
+        "a/b",
+        "a/",
+        "/a/",
+        "/a//b",
+        "/a/./b",
+        "/a/../b",
+        "/a/b/",
+        "///"
+      ]),
+      member_of(["/a", "/a/b", "/b", "/a/b/c"]),
+      binary(max_length: 6),
+      map(binary(max_length: 6), &("/" <> &1))
+    ])
+  end
+
+  defp walked(fs, root) do
+    fs |> VFS.Mountable.walk(root, include_dirs: true) |> Enum.sort()
+  end
+
+  # Segments are 40 bytes so every ancestor is longer than the 64 bytes
+  # below which the VM stores a binary on the heap: a copied ancestor key
+  # is then its own off-heap binary and shows up in `retained_bytes/1`.
+  defp deep_path(depth), do: String.duplicate("/" <> String.duplicate("s", 39), depth) <> "/f"
+
+  defp retained_bytes(build) do
+    Task.await(
+      Task.async(fn ->
+        term = build.()
+        :erlang.garbage_collect()
+        {:binary, binaries} = Process.info(self(), :binary)
+        off_heap = binaries |> Enum.uniq_by(&elem(&1, 0)) |> Enum.map(&elem(&1, 1)) |> Enum.sum()
+        :erts_debug.size(term) * :erlang.system_info(:wordsize) + off_heap
+      end)
+    )
+  end
+
+  defp file_seed(n), do: Map.new(1..n, &{"/d#{rem(&1, 50)}/s#{rem(&1, 7)}/f#{&1}", "x"})
+
+  defp write_files(mem, n) do
+    Enum.reduce(file_seed(n), mem, fn {path, content}, mem ->
+      {:ok, mem} = VFS.Mountable.write_file(mem, path, content, [])
+      mem
+    end)
+  end
+
+  # The first call of a code path pays one-time costs (module loading,
+  # unconsolidated protocol dispatch) that dwarf a cheap op, so a test run
+  # on its own measured those instead of the work. Run `fun` once
+  # unmeasured, then take the least of three: one-time costs can only add.
+  defp reductions(fun) do
+    fun.()
+
+    Enum.min(
+      for _ <- 1..3 do
+        {:reductions, before} = Process.info(self(), :reductions)
+        fun.()
+        {:reductions, later} = Process.info(self(), :reductions)
+        later - before
+      end
+    )
+  end
+
   # ── capabilities_at/2 routing: generators and an independent model ──
 
-  @routing_mountpoints ["/", "/ro", "/ro/tmp", "/svc", "/a/b", "/n"]
+  # `/n/x/y` puts an outer mount under `/n`, so that when `/n` is a nested
+  # table the outer table's synthetic `/n/x` lies inside it.
+  @routing_mountpoints ["/", "/ro", "/ro/tmp", "/svc", "/a/b", "/n", "/n/x/y"]
 
   # Segments chosen to collide: `..`, `.`, empty segments (a doubled
   # slash), mountpoint names, and names that merely extend one.
-  @routing_segments ["ro", "rox", "ro2", "tmp", "tmpx", "svc", "a", "b", "ab", "n", "f"] ++
+  @routing_segments ["ro", "rox", "ro2", "tmp", "tmpx", "svc", "a", "b", "ab", "n", "x", "y", "f"] ++
                       ["..", ".", ""]
 
   defp leaf_kind, do: member_of([:memory, :read_only, :app_service])
@@ -1222,6 +3566,8 @@ defmodule VFS.ContractsTest do
     |> Enum.reverse()
   end
 
+  # The owner's answer, plus `:read` wherever this table itself answers
+  # for the path as a directory above one of its mounts.
   defp model_capabilities(spec, segments) do
     owners =
       for {mp, kind} <- spec,
@@ -1229,19 +3575,30 @@ defmodule VFS.ContractsTest do
           List.starts_with?(segments, mp_segments),
           do: {length(mp_segments), mp_segments, kind}
 
-    case Enum.max_by(owners, &elem(&1, 0), fn -> nil end) do
-      {_, mp_segments, {:nested, inner}} ->
-        model_capabilities(inner, Enum.drop(segments, length(mp_segments)))
+    owned =
+      case Enum.max_by(owners, &elem(&1, 0), fn -> nil end) do
+        {_, mp_segments, {:nested, inner}} ->
+          model_capabilities(inner, Enum.drop(segments, length(mp_segments)))
 
-      {_, _, kind} ->
-        VFS.capabilities(routing_backend(kind))
+        {_, _, kind} ->
+          VFS.capabilities(routing_backend(kind))
 
-      nil ->
-        above_a_mount? =
-          Enum.any?(spec, fn {mp, _} -> List.starts_with?(model_segments(mp), segments) end)
+        nil ->
+          MapSet.new()
+      end
 
-        if above_a_mount?, do: MapSet.new([:read]), else: MapSet.new()
-    end
+    strictly_above_a_mount? =
+      Enum.any?(spec, fn {mp, _} ->
+        mp_segments = model_segments(mp)
+        mp_segments != segments and List.starts_with?(mp_segments, segments)
+      end)
+
+    if strictly_above_a_mount?, do: MapSet.put(owned, :read), else: owned
+  end
+
+  defp directory?(fs, path) do
+    match?({true, _}, VFS.exists?(fs, path)) and
+      match?({:ok, %VFS.Stat{type: :directory}, _}, VFS.stat(fs, path))
   end
 
   # Whether the mount that owns `path` takes a write. A refusal by the

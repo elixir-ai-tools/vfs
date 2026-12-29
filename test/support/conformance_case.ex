@@ -293,6 +293,45 @@ defmodule VFS.ConformanceCase do
             end
           end
         end
+
+        describe "rename/3" do
+          test "moves a file to a new path" do
+            {:ok, fs} = VFS.write_file(fresh(), "/a", "body")
+            {:ok, fs} = VFS.rename(fs, "/a", "/dir/b")
+            assert {:ok, "body", fs} = VFS.read_file(fs, "/dir/b")
+            assert {false, _fs} = VFS.exists?(fs, "/a")
+          end
+
+          test "replaces a file already at the target" do
+            {:ok, fs} = VFS.write_file(fresh(), "/a", "new")
+            {:ok, fs} = VFS.write_file(fs, "/b", "old")
+            {:ok, fs} = VFS.rename(fs, "/a", "/b")
+            assert {:ok, "new", _fs} = VFS.read_file(fs, "/b")
+          end
+
+          test "onto itself leaves the file in place" do
+            {:ok, fs} = VFS.write_file(fresh(), "/a", "body")
+            {:ok, fs} = VFS.rename(fs, "/a", "/x/../a")
+            assert {:ok, "body", _fs} = VFS.read_file(fs, "/a")
+          end
+
+          test "missing source returns :enoent error, onto itself included" do
+            assert {:error, %Error{kind: :enoent}} = VFS.rename(fresh(), "/missing", "/b")
+            assert {:error, %Error{kind: :enoent}} = VFS.rename(fresh(), "/missing", "/missing")
+          end
+
+          test "directory source returns :eisdir error" do
+            {:ok, fs} = VFS.write_file(fresh(), "/dir/x", "y")
+            assert {:error, %Error{kind: :eisdir}} = VFS.rename(fs, "/dir", "/other")
+          end
+
+          test "directory target returns :eisdir error and keeps the source" do
+            {:ok, fs} = VFS.write_file(fresh(), "/dir/x", "y")
+            {:ok, fs} = VFS.write_file(fs, "/a", "body")
+            assert {:error, %Error{kind: :eisdir}} = VFS.rename(fs, "/a", "/dir")
+            assert {:ok, "body", _fs} = VFS.read_file(fs, "/a")
+          end
+        end
       end
 
       if :mkdir in @__backend_caps__ do
@@ -435,6 +474,50 @@ defmodule VFS.ConformanceCase do
             fs = fresh()
             {:ok, fs2} = VFS.write_file(fs, "/a", "v")
             {:ok, "v", _fs3} = VFS.read_file(fs2, "/a")
+          end
+        end
+      end
+
+      describe "contents/2 and diff/3" do
+        test "an empty backend has no contents and no diff against itself" do
+          fs = fresh()
+          assert {:ok, contents, _fs} = VFS.contents(fs)
+          assert contents == %{}
+          assert {:ok, %{added: %{}, changed: %{}, removed: []}, {_, _}} = VFS.diff(fs, fs)
+        end
+
+        test "contents is every written file; diff reports the writes" do
+          if writable?() do
+            base = fresh()
+            {:ok, base} = VFS.write_file(base, "/keep", "k")
+            {:ok, base} = VFS.write_file(base, "/edit", "old")
+            {:ok, base} = VFS.write_file(base, "/dir/gone", "g")
+
+            {:ok, fs} = VFS.write_file(base, "/edit", "new")
+            {:ok, fs} = VFS.write_file(fs, "/dir/sub/added", "a")
+            {:ok, fs} = VFS.rm(fs, "/dir/gone")
+
+            assert {:ok, contents, fs} = VFS.contents(fs)
+            assert contents == %{"/keep" => "k", "/edit" => "new", "/dir/sub/added" => "a"}
+
+            assert {:ok, diff, {_base, _fs}} = VFS.diff(base, fs)
+
+            assert diff == %{
+                     added: %{"/dir/sub/added" => "a"},
+                     changed: %{"/edit" => "new"},
+                     removed: ["/dir/gone"]
+                   }
+          end
+        end
+
+        test "a bound that is passed is :einval; one that is met is not" do
+          if writable?() do
+            {:ok, fs} = VFS.write_file(fresh(), "/a", "12345")
+            assert {:error, %Error{kind: :einval, path: "/a"}} = VFS.contents(fs, max_bytes: 4)
+            assert {:error, %Error{kind: :einval, path: "/a"}} = VFS.contents(fs, max_files: 0)
+            # "/" and "/a" are two entries.
+            assert {:error, %Error{kind: :einval, path: "/a"}} = VFS.contents(fs, max_entries: 1)
+            assert {:ok, _, _} = VFS.contents(fs, max_bytes: 5, max_files: 1, max_entries: 2)
           end
         end
       end

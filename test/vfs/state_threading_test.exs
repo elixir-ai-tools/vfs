@@ -55,6 +55,84 @@ defmodule VFS.StateThreadingTest do
     end
   end
 
+  # `VFS.rename/3` reads the source, then writes and removes. The impl the
+  # read returns must be the one written to, removed from and returned:
+  # the read's cache miss is counted on it, so it shows in the result.
+  describe "rename/3 threads the source read's state forward" do
+    alias VFS.Test.AppService
+
+    test "the impl returned by the read receives the write and the remove" do
+      svc = AppService.new(%{"/a" => "x"})
+
+      {:ok, svc} = VFS.rename(svc, "/a", "/b")
+
+      assert svc.misses == 1
+      assert %{"/b" => "x"} == svc.storage
+    end
+
+    test "a rename onto itself returns the impl the read returned" do
+      svc = AppService.new(%{"/a" => "x"})
+
+      {:ok, svc} = VFS.rename(svc, "/a", "/a")
+      assert svc.misses == 1
+
+      {:ok, "x", svc} = VFS.read_file(svc, "/a")
+      assert {svc.misses, svc.hits} == {1, 1}
+    end
+
+    test "through a mount table, nested tables included" do
+      inner = VFS.new() |> VFS.mount("/svc", AppService.new(%{"/a" => "x", "/c" => "y"}))
+      fs = VFS.new() |> VFS.mount("/n", inner)
+
+      {:ok, fs} = VFS.rename(fs, "/n/svc/a", "/n/svc/b")
+      {:ok, fs} = VFS.rename(fs, "/n/svc/c", "/n/svc/c")
+
+      %VFS{mounts: [{"/n", %VFS{mounts: [{"/svc", svc}]}}]} = fs
+      assert svc.misses == 2
+      assert %{"/b" => "x", "/c" => "y"} == svc.storage
+    end
+  end
+
+  describe "contents/2 and diff/3 thread the read state back" do
+    test "the impl returned by contents has a warm cache" do
+      lf = LazyFake.new(%{"/a" => "1", "/b/c" => "2"})
+
+      {:ok, %{"/a" => "1", "/b/c" => "2"}, lf} = VFS.contents(lf)
+      assert {lf.misses, lf.hits} == {2, 0}
+      assert lf.cache == %{"/a" => "1", "/b/c" => "2"}
+
+      {:ok, _, lf} = VFS.contents(lf)
+      assert {lf.misses, lf.hits} == {2, 2}
+    end
+
+    test "contents threads state back into the right mount slot" do
+      fs =
+        VFS.new()
+        |> VFS.mount("/", VFS.Memory.new(%{"/top" => "t"}))
+        |> VFS.mount("/lazy", LazyFake.new(%{"/a" => "1"}))
+
+      {:ok, _, fs} = VFS.contents(fs)
+      {:ok, _, fs} = VFS.contents(fs)
+
+      assert [{"/lazy", %LazyFake{misses: 1, hits: 1}}, {"/", _}] = VFS.mounts(fs)
+    end
+
+    test "diff returns both impls with the caches its reads filled" do
+      before = LazyFake.new(%{"/same" => "s", "/edit" => "a", "/grow" => "a", "/old" => "x"})
+      later = LazyFake.new(%{"/same" => "s", "/edit" => "b", "/grow" => "aa", "/new" => "n"})
+
+      {:ok, _, {before, later}} = VFS.diff(before, later)
+
+      # Every file of `later` is read; of `before`, only the equal-size ones.
+      assert later.misses == 4
+      assert before.cache == %{"/same" => "s", "/edit" => "a"}
+
+      {:ok, _, {before, later}} = VFS.diff(before, later)
+      assert {before.misses, before.hits} == {2, 2}
+      assert {later.misses, later.hits} == {4, 4}
+    end
+  end
+
   property "threading state across N reads of distinct paths yields N misses + 0 hits" do
     check all paths <-
                 list_of(member_of(["/a", "/b", "/c", "/d", "/e"]),
