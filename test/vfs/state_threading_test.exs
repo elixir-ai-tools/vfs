@@ -55,6 +55,46 @@ defmodule VFS.StateThreadingTest do
     end
   end
 
+  describe "contents/2 and diff/3 thread the read state back" do
+    test "the impl returned by contents has a warm cache" do
+      lf = LazyFake.new(%{"/a" => "1", "/b/c" => "2"})
+
+      {:ok, %{"/a" => "1", "/b/c" => "2"}, lf} = VFS.contents(lf)
+      assert {lf.misses, lf.hits} == {2, 0}
+      assert lf.cache == %{"/a" => "1", "/b/c" => "2"}
+
+      {:ok, _, lf} = VFS.contents(lf)
+      assert {lf.misses, lf.hits} == {2, 2}
+    end
+
+    test "contents threads state back into the right mount slot" do
+      fs =
+        VFS.new()
+        |> VFS.mount("/", VFS.Memory.new(%{"/top" => "t"}))
+        |> VFS.mount("/lazy", LazyFake.new(%{"/a" => "1"}))
+
+      {:ok, _, fs} = VFS.contents(fs)
+      {:ok, _, fs} = VFS.contents(fs)
+
+      assert [{"/lazy", %LazyFake{misses: 1, hits: 1}}, {"/", _}] = VFS.mounts(fs)
+    end
+
+    test "diff returns both impls with the caches its reads filled" do
+      before = LazyFake.new(%{"/same" => "s", "/edit" => "a", "/grow" => "a", "/old" => "x"})
+      later = LazyFake.new(%{"/same" => "s", "/edit" => "b", "/grow" => "aa", "/new" => "n"})
+
+      {:ok, _, {before, later}} = VFS.diff(before, later)
+
+      # Every file of `later` is read; of `before`, only the equal-size ones.
+      assert later.misses == 4
+      assert before.cache == %{"/same" => "s", "/edit" => "a"}
+
+      {:ok, _, {before, later}} = VFS.diff(before, later)
+      assert {before.misses, before.hits} == {2, 2}
+      assert {later.misses, later.hits} == {4, 4}
+    end
+  end
+
   property "threading state across N reads of distinct paths yields N misses + 0 hits" do
     check all paths <-
                 list_of(member_of(["/a", "/b", "/c", "/d", "/e"]),

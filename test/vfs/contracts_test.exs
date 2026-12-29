@@ -21,6 +21,10 @@ defmodule VFS.ContractsTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
+  # Backends whose `stat.size` is the file's byte size, as `%VFS.Stat{}`
+  # documents. `:unknown_size` deliberately is not one of them.
+  @honest_backends [:memory, :lazy_fake, :git_fake, :app_service]
+
   # ─────────────────────────────────────────────────────────────────────
   # CONTRACT: walk yields exactly the read-reachable namespace
   # ─────────────────────────────────────────────────────────────────────
@@ -708,6 +712,439 @@ defmodule VFS.ContractsTest do
       end
     end
   end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: contents/2 is exactly walk's regular files, each with its
+  # read_file result
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # `VFS.contents/2` documents itself as "every regular file reachable
+  # through `read_file/2`". That is the same namespace `walk/3` yields,
+  # so a shadowed path must not appear and no reachable file may be
+  # missing — over every backend shape, not only `VFS.Memory`.
+  describe "contents/2 = walk's regular files with their read_file results" do
+    property "equals {path => read_file(path)} over walk, for any mount table and backend" do
+      check all spec <- any_backend_mount_table_spec(), max_runs: 150 do
+        fs = build_any_backend_mount_table(spec)
+
+        expected =
+          for {path, %VFS.Stat{type: :regular}} <- VFS.walk(fs, "/"), into: %{} do
+            {:ok, bin, _} = VFS.read_file(fs, path)
+            {path, bin}
+          end
+
+        assert {:ok, contents, _fs} = VFS.contents(fs)
+
+        assert contents == expected, """
+        contents/2 disagrees with walk + read_file.
+        Mount table: #{inspect(spec, pretty: true)}
+        """
+
+        # Independent of walk: the model built from the spec by
+        # longest-prefix ownership.
+        assert contents == model_contents(spec)
+      end
+    end
+
+    test "a path shadowed by a longer mount does not appear" do
+      fs =
+        VFS.new()
+        |> VFS.mount("/", VFS.Memory.new(%{"/a/old" => "shadowed", "/top" => "t"}))
+        |> VFS.mount("/a", VFS.Test.GitFake.commit(%{"/new" => "live"}))
+
+      assert {:ok, %{"/top" => "t", "/a/new" => "live"}, _} = VFS.contents(fs)
+    end
+
+    test "directories are not listed: an empty directory does not appear" do
+      {:ok, mem} = VFS.mkdir(VFS.Memory.new(%{"/a" => "1"}), "/empty/nested", parents: true)
+      assert {:ok, %{"/a" => "1"}, _} = VFS.contents(mem)
+      assert {:ok, %{}, _} = VFS.contents(VFS.new())
+    end
+
+    test "an error reading any one file fails the whole call with that error" do
+      # UnreadableDir lists `/ok` as a regular file but cannot read it.
+      assert {:error, %VFS.Error{kind: :enotsup, path: "/ok"}} =
+               VFS.contents(VFS.Test.UnreadableDir.new())
+
+      fs =
+        VFS.new()
+        |> VFS.mount("/", VFS.Memory.new(%{"/fine" => "x"}))
+        |> VFS.mount("/m", VFS.Test.UnreadableDir.new())
+
+      assert {:error, %VFS.Error{kind: :enotsup, path: "/m/ok", mount: "/m"}} = VFS.contents(fs)
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: contents/2 bounds — :max_files and :max_bytes
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # A bound that is exceeded fails the whole call with `:einval` carrying
+  # the path that crossed it; a bound that is not exceeded changes
+  # nothing. Both directions matter: a bound that is silently ignored
+  # lets an object store be read into memory, and one that fires early
+  # loses data the caller asked for.
+  describe "contents/2 bounds" do
+    property "succeeds iff file count <= :max_files and total bytes <= :max_bytes" do
+      check all spec <- any_backend_mount_table_spec(),
+                max_files <- one_of([constant(:infinity), integer(0..12)]),
+                max_bytes <- one_of([constant(:infinity), integer(0..40)]),
+                max_runs: 200 do
+        fs = build_any_backend_mount_table(spec)
+        all = model_contents(spec)
+
+        fits? =
+          within?(map_size(all), max_files) and within?(total_bytes(all), max_bytes)
+
+        case VFS.contents(fs, max_files: max_files, max_bytes: max_bytes) do
+          {:ok, contents, _fs} ->
+            assert fits?, "bounds #{max_files}/#{max_bytes} were ignored for #{inspect(all)}"
+            assert contents == all
+
+          {:error, %VFS.Error{kind: :einval, path: path}} ->
+            refute fits?, "bounds #{max_files}/#{max_bytes} fired early for #{inspect(all)}"
+            assert is_map_key(all, path), "bound error names #{inspect(path)}, not a file"
+        end
+      end
+    end
+
+    test "a backend whose stat under-reports size is still bounded by the bytes read" do
+      fs = VFS.Test.UnknownSize.new(%{"/a" => "12345", "/b" => "678"})
+
+      assert {:error, %VFS.Error{kind: :einval}} = VFS.contents(fs, max_bytes: 7)
+      assert {:ok, %{"/a" => "12345", "/b" => "678"}, _} = VFS.contents(fs, max_bytes: 8)
+    end
+
+    test "an unbounded backend terminates under :max_files or :max_bytes" do
+      for fs <- [
+            VFS.Test.InfiniteTree.new(),
+            VFS.new() |> VFS.mount("/inf", VFS.Test.InfiniteTree.new())
+          ],
+          opts <- [[max_files: 5], [max_bytes: 500], [max_files: 0], [max_bytes: 0]] do
+        assert {:ok, {:error, %VFS.Error{kind: :einval}}} =
+                 within_one_second(fn -> VFS.contents(fs, opts) end),
+               "contents/2 with #{inspect(opts)} did not terminate over an infinite tree"
+      end
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: diff/3 describes exactly the change from `before` to `later`
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # `added` and `changed` carry the new contents, `removed` is a sorted
+  # list. The defining law: applying a diff to `contents(before)` gives
+  # `contents(later)`. The model diff pins the rest (nothing unchanged
+  # is reported, nothing is reported under the wrong key).
+  describe "diff/3" do
+    property "diff(a, a) is empty" do
+      check all spec <- any_backend_mount_table_spec(), max_runs: 100 do
+        fs = build_any_backend_mount_table(spec)
+        assert {:ok, %{added: %{}, changed: %{}, removed: []}, {_, _}} = VFS.diff(fs, fs)
+      end
+    end
+
+    property "applying diff(a, b) to contents(a) yields contents(b), for any backend" do
+      # Holds even when a backend's stat mis-reports sizes: `changed`
+      # carries the new contents, so a spurious entry is still correct
+      # to apply.
+      check all spec_a <- any_backend_mount_table_spec(),
+                spec_b <- any_backend_mount_table_spec(),
+                max_runs: 200 do
+        a = build_any_backend_mount_table(spec_a)
+        b = build_any_backend_mount_table(spec_b)
+        {:ok, before, _} = VFS.contents(a)
+        {:ok, later, _} = VFS.contents(b)
+
+        assert {:ok, diff, {_a, _b}} = VFS.diff(a, b)
+
+        applied =
+          before |> Map.drop(diff.removed) |> Map.merge(diff.added) |> Map.merge(diff.changed)
+
+        assert applied == later
+        assert diff.removed == Enum.sort(diff.removed)
+        assert Enum.all?(diff.removed, &(is_map_key(before, &1) and not is_map_key(later, &1)))
+        assert Map.keys(diff.added) -- Map.keys(before) == Map.keys(diff.added)
+        assert Map.keys(diff.changed) -- Map.keys(before) == []
+      end
+    end
+
+    property "diff(a, b) is exactly the model diff when stat sizes are accurate" do
+      check all spec_a <- any_backend_mount_table_spec(@honest_backends),
+                spec_b <- any_backend_mount_table_spec(@honest_backends),
+                max_runs: 200 do
+        a = build_any_backend_mount_table(spec_a)
+        b = build_any_backend_mount_table(spec_b)
+
+        assert {:ok, diff, _} = VFS.diff(a, b)
+        assert diff == model_diff(model_contents(spec_a), model_contents(spec_b))
+      end
+    end
+
+    test "sizes are trusted: a stat that mis-reports size makes an unchanged file `changed`" do
+      # The documented price of not reading both sides. UnknownSize says
+      # 0 bytes; Memory says 2. Same contents, different stat sizes.
+      before = VFS.Test.UnknownSize.new(%{"/f" => "ab"})
+      later = VFS.Memory.new(%{"/f" => "ab"})
+
+      assert {:ok, %{added: %{}, changed: %{"/f" => "ab"}, removed: []}, _} =
+               VFS.diff(before, later)
+    end
+
+    test "reports added, changed (new contents only) and removed; directories are not reported" do
+      before = VFS.Memory.new(%{"/a.txt" => "1", "/old.txt" => "x", "/same" => "s", "/len" => "ab"})
+      {:ok, before} = VFS.mkdir(before, "/gone-dir")
+
+      later =
+        VFS.Memory.new(%{"/a.txt" => "2", "/report.txt" => "ok", "/same" => "s", "/len" => "abc"})
+
+      {:ok, later} = VFS.mkdir(later, "/new-dir")
+
+      assert {:ok, diff, {^before, ^later}} = VFS.diff(before, later)
+
+      assert diff == %{
+               added: %{"/report.txt" => "ok"},
+               changed: %{"/a.txt" => "2", "/len" => "abc"},
+               removed: ["/old.txt"]
+             }
+    end
+
+    test "different stat sizes mean changed without reading the old side" do
+      # `before` cannot be read at all, so a read of it would fail the call.
+      before = VFS.Test.UnreadableDir.new()
+      later = VFS.Memory.new(%{"/ok" => "now longer"})
+      assert {:ok, %{changed: %{"/ok" => "now longer"}}, _} = VFS.diff(before, later)
+    end
+
+    test "a removed file is never read" do
+      before = VFS.Test.UnreadableDir.new()
+      assert {:ok, %{added: %{}, changed: %{}, removed: ["/ok"]}, _} = VFS.diff(before, VFS.new())
+    end
+
+    test "an error reading either side fails the whole call with that error" do
+      unreadable = VFS.Test.UnreadableDir.new()
+      same_size = VFS.Memory.new(%{"/ok" => ""})
+
+      # later side: every file of `later` is read
+      assert {:error, %VFS.Error{kind: :enotsup, path: "/ok"}} = VFS.diff(VFS.new(), unreadable)
+      # before side: equal sizes force a read of the old file
+      assert {:error, %VFS.Error{kind: :enotsup, path: "/ok"}} = VFS.diff(unreadable, same_size)
+    end
+  end
+
+  describe "diff/3 bounds" do
+    property "succeeds iff both sides fit :max_files and the bytes read fit :max_bytes" do
+      check all spec_a <- any_backend_mount_table_spec(@honest_backends),
+                spec_b <- any_backend_mount_table_spec(@honest_backends),
+                max_files <- one_of([constant(:infinity), integer(0..12)]),
+                max_bytes <- one_of([constant(:infinity), integer(0..60)]),
+                max_runs: 200 do
+        a = build_any_backend_mount_table(spec_a)
+        b = build_any_backend_mount_table(spec_b)
+        before = model_contents(spec_a)
+        later = model_contents(spec_b)
+
+        # Every file of `later` is read; a file of `before` is read only
+        # when `later` has the same path at the same stat size.
+        bytes_read =
+          total_bytes(later) +
+            (before
+             |> Map.take(Map.keys(later))
+             |> Enum.filter(fn {path, _} -> stat_size(a, path) == stat_size(b, path) end)
+             |> Map.new()
+             |> total_bytes())
+
+        fits? =
+          within?(map_size(before), max_files) and within?(map_size(later), max_files) and
+            within?(bytes_read, max_bytes)
+
+        case VFS.diff(a, b, max_files: max_files, max_bytes: max_bytes) do
+          {:ok, diff, _} ->
+            assert fits?, "bounds #{max_files}/#{max_bytes} were ignored"
+            assert diff == model_diff(before, later)
+
+          {:error, %VFS.Error{kind: :einval, path: path}} ->
+            refute fits?, "bounds #{max_files}/#{max_bytes} fired early"
+            assert is_map_key(before, path) or is_map_key(later, path)
+        end
+      end
+    end
+
+    test "an unbounded backend on either side terminates under :max_files" do
+      inf = VFS.Test.InfiniteTree.new()
+      mem = VFS.Memory.new(%{"/file" => "x"})
+
+      for {before, later} <- [{inf, inf}, {inf, mem}, {mem, inf}] do
+        assert {:ok, {:error, %VFS.Error{kind: :einval}}} =
+                 within_one_second(fn -> VFS.diff(before, later, max_files: 4) end)
+      end
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: contents/2 and diff/3 options are validated, never crash
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # Bounds arrive from runtime config and LLM tool calls. A malformed
+  # bound must be `:einval` — a typo'd key or a negative limit that is
+  # quietly treated as "unbounded" is the silent wrong answer.
+  describe "adversarial inputs: contents/2 and diff/3 options" do
+    setup do
+      {:ok, fs: VFS.new() |> VFS.mount("/", VFS.Memory.new(%{"/a" => "1", "/b/c" => "22"}))}
+    end
+
+    property "any malformed options value is :einval with no path", %{fs: fs} do
+      check all opts <- malformed_bound_opts(), max_runs: 300 do
+        assert {:error, %VFS.Error{kind: :einval, path: nil}} = VFS.contents(fs, opts)
+        assert {:error, %VFS.Error{kind: :einval, path: nil}} = VFS.diff(fs, fs, opts)
+      end
+    end
+
+    property "any well-formed bounds either succeed or fail :einval", %{fs: fs} do
+      check all opts <- well_formed_bound_opts(), max_runs: 200 do
+        assert match?({:ok, %{}, _}, VFS.contents(fs, opts)) or
+                 match?({:error, %VFS.Error{kind: :einval}}, VFS.contents(fs, opts))
+
+        assert match?({:ok, %{}, {_, _}}, VFS.diff(fs, fs, opts)) or
+                 match?({:error, %VFS.Error{kind: :einval}}, VFS.diff(fs, fs, opts))
+      end
+    end
+  end
+
+  defp malformed_bound_opts do
+    bad_value =
+      one_of([
+        integer(-1000..-1),
+        float(),
+        binary(max_length: 4),
+        constant(nil),
+        constant(:unbounded),
+        list_of(integer(), max_length: 2),
+        tuple({integer(), integer()})
+      ])
+
+    key = member_of([:max_files, :max_bytes])
+    good_pair = tuple({key, one_of([integer(0..100), constant(:infinity)])})
+
+    one_of([
+      # not a keyword list at all
+      one_of([
+        integer(),
+        binary(),
+        atom(:alphanumeric),
+        map_of(key, integer(0..9), max_length: 2),
+        constant(nil)
+      ]),
+      list_of(one_of([integer(), binary(), tuple({binary(), integer()})]), min_length: 1),
+      # a known key with a bad value, anywhere among good pairs (a later
+      # duplicate key must not hide behind an earlier valid one)
+      bind(tuple({list_of(good_pair, max_length: 2), key, bad_value}), fn {good, k, v} ->
+        member_of([[{k, v} | good], good ++ [{k, v}]])
+      end),
+      # an unknown key (a typo must not read as "unbounded")
+      bind(list_of(good_pair, max_length: 2), fn good ->
+        map(member_of([:max_byte, :maxbytes, :limit, :max_depth]), &[{&1, 1} | good])
+      end)
+    ])
+  end
+
+  defp well_formed_bound_opts do
+    list_of(
+      tuple({
+        member_of([:max_files, :max_bytes]),
+        one_of([integer(0..10), constant(:infinity)])
+      }),
+      max_length: 3
+    )
+  end
+
+  defp within_one_second(fun) do
+    task = Task.async(fun)
+    Task.yield(task, 1_000) || Task.shutdown(task, :brutal_kill)
+  end
+
+  defp within?(_n, :infinity), do: true
+  defp within?(n, max), do: n <= max
+
+  defp total_bytes(contents) do
+    contents |> Map.values() |> Enum.map(&byte_size/1) |> Enum.sum()
+  end
+
+  defp stat_size(fs, path) do
+    {:ok, %VFS.Stat{size: size}, _} = VFS.stat(fs, path)
+    size
+  end
+
+  defp model_diff(before, later) do
+    %{
+      added: Map.drop(later, Map.keys(before)),
+      changed:
+        Map.filter(later, fn {path, bin} -> is_map_key(before, path) and before[path] != bin end),
+      removed: before |> Map.drop(Map.keys(later)) |> Map.keys() |> Enum.sort()
+    }
+  end
+
+  # The read-reachable files of a mount-table spec, computed without the
+  # library's walk: a file belongs to the namespace iff the longest
+  # mountpoint that prefixes its full path is the mount that holds it.
+  defp model_contents(spec) do
+    mountpoints = Enum.map(spec, &elem(&1, 0))
+
+    for {mp, files, _backend} <- spec,
+        {sub, bin} <- files,
+        full = VFS.Path.join(mp, String.trim_leading(sub, "/")),
+        owner(mountpoints, full) == mp,
+        into: %{},
+        do: {full, bin}
+  end
+
+  defp owner(mountpoints, path) do
+    mountpoints
+    |> Enum.filter(&match?({:ok, _}, VFS.Path.relative_to(path, &1)))
+    |> Enum.max_by(&byte_size/1)
+  end
+
+  defp any_backend_mount_table_spec(backends \\ [:unknown_size | @honest_backends]) do
+    list_of(
+      tuple({
+        member_of(["/", "/a", "/b", "/a/sub", "/x/y/z"]),
+        shadowable_file_seed(),
+        member_of(backends)
+      }),
+      min_length: 1,
+      max_length: 4
+    )
+    |> map(&Enum.uniq_by(&1, fn {mp, _, _} -> mp end))
+  end
+
+  # Includes paths under `/a` and `/sub` so a `/` or `/a` mount really
+  # does hold files that a longer mount shadows, and a small content
+  # alphabet so two independent seeds often agree, differ at equal
+  # size, and differ in size.
+  defp shadowable_file_seed do
+    list_of(
+      tuple({
+        member_of(["/p", "/q", "/r/s", "/t/u/v", "/a/p", "/a/sub/q", "/sub/q", "/b"]),
+        member_of(["", "x", "y", "xx", "yy", "xyz", <<0, 255>>])
+      }),
+      max_length: 5
+    )
+    |> map(&Enum.uniq_by(&1, fn {p, _} -> p end))
+    |> map(&Map.new/1)
+    |> map(&drop_conflicts/1)
+  end
+
+  defp build_any_backend_mount_table(spec) do
+    Enum.reduce(spec, VFS.new(), fn {mp, files, backend}, vfs ->
+      VFS.mount(vfs, mp, build_backend(backend, files))
+    end)
+  end
+
+  defp build_backend(:memory, files), do: VFS.Memory.new(files)
+  defp build_backend(:lazy_fake, files), do: VFS.Test.LazyFake.new(files)
+  defp build_backend(:git_fake, files), do: VFS.Test.GitFake.commit(files)
+  defp build_backend(:app_service, files), do: VFS.Test.AppService.new(files)
+  defp build_backend(:unknown_size, files), do: VFS.Test.UnknownSize.new(files)
 
   defp maybe_byte_range do
     one_of([

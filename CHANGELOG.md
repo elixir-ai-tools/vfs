@@ -10,6 +10,25 @@ will always be flagged here.
 
 ## [Unreleased]
 
+### Added
+
+  - **`VFS.contents/2`** — read every regular file into a map of absolute
+    path to contents, across mounts, over exactly the namespace `walk/3`
+    yields (shadowed paths left out; directories not listed). Returns
+    `{:ok, contents, impl}` with the read state threaded back.
+  - **`VFS.diff/3`** — say what changed from one filesystem value to
+    another: `{:ok, %{added: %{path => new}, changed: %{path => new},
+    removed: [sorted paths]}, {before, later}}`. Sizes from `stat` are
+    compared first; a file is read from both sides only when they match.
+  - Both take `:max_files` / `:max_bytes` (default `:infinity`). A bound
+    that is passed, or a malformed option, is `:einval`; an error reading
+    any one file fails the whole call. No partial results.
+  - Telemetry: `[:vfs, :contents, :start | :stop | :exception]` and
+    `[:vfs, :diff, :start | :stop | :exception]`, one span per call.
+
+  Both are helpers composed from `walk/3` and `stream_read/3`. The
+  `VFS.Mountable` protocol is unchanged.
+
 ## [0.1.0] - 2026-06-12
 
 First public release.

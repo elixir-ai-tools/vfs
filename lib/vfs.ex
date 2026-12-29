@@ -9,7 +9,8 @@ defmodule VFS do
   `%VFS{}` for namespacing.
 
   The data-flow ops in this module — `read_file/2`, `stream_read/3`,
-  `write_file/4`, `mkdir/3`, `rm/3`, `walk/3`, `materialize/2` — are
+  `write_file/4`, `mkdir/3`, `rm/3`, `walk/3`, `materialize/2`,
+  `contents/2`, `diff/3` — are
   wrapped in `:telemetry.span/3` so consumers can attach OpenTelemetry,
   log, or metric handlers. The cheap lookups (`exists?/2`, `stat/2`,
   `readdir/2`, `capabilities/1`) are not instrumented. The "Telemetry
@@ -41,10 +42,20 @@ defmodule VFS do
     * `[:vfs, :rm, :start | :stop | :exception]`
     * `[:vfs, :walk, :start | :stop]`         (terminal — emitted on enumeration end)
     * `[:vfs, :materialize, :start | :stop | :exception]`
+    * `[:vfs, :contents, :start | :stop | :exception]`
+    * `[:vfs, :diff, :start | :stop | :exception]`
     * `[:vfs, :cache, :hit | :miss]`          (emitted by lazy backends themselves)
 
   Metadata always includes `%{impl: <impl module>}`. Errors land in the
   `:stop` event metadata as `%{error: %VFS.Error{...}}`.
+
+  `contents/2` and `diff/3` are compositions of `walk/3` and
+  `stream_read/3`, but emit only their own event — one span per call,
+  not one per file. `[:vfs, :contents, :stop]` measures
+  `%{duration, files, bytes}`; `[:vfs, :diff, :stop]` measures
+  `%{duration, added, changed, removed, bytes}`, where `bytes` is the
+  bytes read. `diff/3` metadata carries `:impl` (the `later` side) and
+  `:before_impl`.
   """
 
   alias VFS.Error
@@ -55,6 +66,19 @@ defmodule VFS do
   @type mount :: {VPath.t(), Mountable.t()}
 
   @type t :: %__MODULE__{mounts: [mount]}
+
+  @typedoc "A limit for `contents/2` and `diff/3`: a count, or `:infinity` for none."
+  @type bound :: non_neg_integer() | :infinity
+
+  @typedoc """
+  What `diff/3` reports, by absolute path. `:added` and `:changed` carry
+  the *new* contents; `:removed` is sorted. Directories never appear.
+  """
+  @type diff :: %{
+          added: %{String.t() => binary},
+          changed: %{String.t() => binary},
+          removed: [String.t()]
+        }
 
   defstruct mounts: []
 
@@ -346,6 +370,147 @@ defmodule VFS do
   end
 
   @doc """
+  Read every regular file into a map of absolute path to contents.
+
+  The namespace is exactly the one `walk/3` yields and `read_file/2` can
+  reach: across mounts, with a path shadowed by a longer mount left out.
+  Directories are not listed, so an empty directory does not appear, and
+  neither do symlinks or other non-regular entries.
+
+  The state is threaded back like every other read: the returned impl
+  carries whatever caches the reads filled.
+
+  ## Options
+
+  It reads everything into memory, so bound it when the backend may be
+  large (a database, an object store) or unbounded:
+
+    * `:max_files` — the most files to read. Default `:infinity`.
+    * `:max_bytes` — the most bytes to read in total. Default `:infinity`.
+
+  Each is a non-negative integer or `:infinity`. Anything else — a
+  negative or non-integer value, an unknown key, options that are not a
+  keyword list — is `{:error, %VFS.Error{kind: :einval, path: nil}}`.
+
+  ## Errors
+
+  All or nothing: there are no partial results.
+
+    * A bound that is passed fails the call with
+      `%VFS.Error{kind: :einval}` whose `:path` is the file that crossed
+      it (a malformed option has `path: nil`). Reading stops there. A
+      file is refused from its `stat` size where that already passes
+      `:max_bytes`, before any of it is read; the bytes actually read are
+      counted too, for backends whose `stat` under-reports.
+    * An error reading any one file fails the call with that error.
+
+  A subtree whose `readdir/2` fails is skipped, as in `walk/3`. An
+  unbounded backend never returns without a bound.
+
+  ## Examples
+
+      iex> fs = VFS.new() |> VFS.mount("/", VFS.Memory.new(%{"/a.txt" => "1", "/dir/b.txt" => "2"}))
+      iex> {:ok, contents, _fs} = VFS.contents(fs)
+      iex> contents
+      %{"/a.txt" => "1", "/dir/b.txt" => "2"}
+
+      iex> mem = VFS.Memory.new(%{"/a.txt" => "12345"})
+      iex> {:error, err} = VFS.contents(mem, max_bytes: 4)
+      iex> {err.kind, err.path}
+      {:einval, "/a.txt"}
+  """
+  @spec contents(Mountable.t(), keyword) ::
+          {:ok, %{String.t() => binary}, Mountable.t()} | {:error, Error.t()}
+  def contents(impl, opts \\ []) do
+    span(:contents, %{impl: impl_module(impl), opts: opts}, fn ->
+      with {:ok, bounds} <- bounds(opts),
+           {:ok, files, bytes, impl2} <- read_all(impl, bounds) do
+        {{:ok, files, impl2}, %{files: map_size(files), bytes: bytes}, %{}}
+      else
+        {:error, %Error{} = err} -> {{:error, err}, %{files: 0, bytes: 0}, %{error: err}}
+      end
+    end)
+  end
+
+  @doc """
+  Say what changed from filesystem `before` to filesystem `later`, by path.
+
+  Returns `{:ok, diff, {before, later}}`. `diff.added` and `diff.changed`
+  map each path to its contents in `later` (the old contents are not
+  carried); `diff.removed` is a sorted list of paths. Applying it to
+  `contents(before)` — drop `removed`, merge `added` and `changed` —
+  gives `contents(later)`. Only regular files are compared, over the
+  same namespace as `contents/2`: a new or removed empty directory is
+  not reported.
+
+  Both impls are threaded back, as a pair in the usual last position,
+  carrying whatever caches the reads filled.
+
+  ## What is read
+
+  Sizes are compared before contents. A path in both whose two `stat`
+  sizes differ is `changed` without reading `before`; equal sizes need
+  both files read. Every file of `later` is read, since its contents are
+  either reported or compared. A removed file is never read.
+
+  Sizes are trusted: a backend whose `stat` mis-reports a size can have
+  an unchanged file reported as `changed` (applying the diff is still
+  correct).
+
+  ## Options
+
+  The same as `contents/2`, validated the same way:
+
+    * `:max_files` — the most files on *either* side. Default `:infinity`.
+    * `:max_bytes` — the most bytes to read in total, both sides
+      together. Default `:infinity`.
+
+  ## Errors
+
+  As `contents/2`: a bound that is passed is `:einval` with the `:path`
+  that crossed it, an error reading any file on either side fails the
+  call, and there are no partial results. An unbounded backend on either
+  side never returns without `:max_files`.
+
+  ## Examples
+
+      iex> before = VFS.Memory.new(%{"/a.txt" => "1", "/old.txt" => "x"})
+      iex> later = VFS.Memory.new(%{"/a.txt" => "2", "/report.txt" => "ok"})
+      iex> {:ok, diff, {_before, _later}} = VFS.diff(before, later)
+      iex> diff
+      %{added: %{"/report.txt" => "ok"}, changed: %{"/a.txt" => "2"}, removed: ["/old.txt"]}
+
+      iex> fs = VFS.Memory.new(%{"/a.txt" => "1"})
+      iex> {:ok, diff, _} = VFS.diff(fs, fs)
+      iex> diff
+      %{added: %{}, changed: %{}, removed: []}
+  """
+  @spec diff(Mountable.t(), Mountable.t(), keyword) ::
+          {:ok, diff(), {Mountable.t(), Mountable.t()}} | {:error, Error.t()}
+  def diff(before, later, opts \\ []) do
+    meta = %{impl: impl_module(later), before_impl: impl_module(before), opts: opts}
+
+    span(:diff, meta, fn ->
+      with {:ok, {max_files, max_bytes}} <- bounds(opts),
+           {:ok, old} <- list_files(before, max_files),
+           {:ok, new} <- list_files(later, max_files),
+           {:ok, diff, bytes, impls} <- compare(old, new, {before, later}, max_bytes) do
+        counts = %{
+          added: map_size(diff.added),
+          changed: map_size(diff.changed),
+          removed: length(diff.removed),
+          bytes: bytes
+        }
+
+        {{:ok, diff, impls}, counts, %{}}
+      else
+        {:error, %Error{} = err} ->
+          {{:error, err}, %{added: 0, changed: 0, removed: 0, bytes: 0}, %{error: err}}
+      end
+    end)
+  end
+
+  @doc """
   Raise a helpful error if `value` does not implement `VFS.Mountable`.
 
   Useful at trust boundaries (constructor arguments, public API entry
@@ -423,6 +588,141 @@ defmodule VFS do
     # contribute "a" — emit it once or readdir lists duplicates.
     |> Enum.uniq()
   end
+
+  # ── contents / diff ───────────────────────────────────────────────────────
+
+  @spec bounds(term) :: {:ok, {bound(), bound()}} | {:error, Error.t()}
+  defp bounds(opts) do
+    # Every pair is checked, not just the first per key: an unknown key
+    # is most likely a typo'd bound, and reading it as "unbounded" is
+    # the silent wrong answer.
+    if Keyword.keyword?(opts) and Enum.all?(opts, &bound?/1) do
+      {:ok, {Keyword.get(opts, :max_files, :infinity), Keyword.get(opts, :max_bytes, :infinity)}}
+    else
+      message =
+        ":max_files and :max_bytes must each be a non-negative integer or :infinity, " <>
+          "and are the only options; got: #{inspect(opts)}"
+
+      {:error, Error.new(:einval, message: message)}
+    end
+  end
+
+  defp bound?({key, :infinity}) when key in [:max_files, :max_bytes], do: true
+  defp bound?({key, n}) when key in [:max_files, :max_bytes], do: is_integer(n) and n >= 0
+  defp bound?(_), do: false
+
+  defp within(_count, :infinity, _option, _path), do: :ok
+  defp within(count, max, _option, _path) when count <= max, do: :ok
+
+  defp within(_count, max, option, path) do
+    {:error,
+     Error.new(:einval, path: path, message: "#{inspect(option)} #{max} exceeded at #{path}")}
+  end
+
+  # Calls the protocol, not `walk/3`, so the composition emits only its
+  # own telemetry span.
+  defp regular_files(impl) do
+    impl
+    |> Mountable.walk("/", [])
+    |> Stream.filter(fn {_path, %VFS.Stat{type: type}} -> type == :regular end)
+  end
+
+  # Reads are interleaved with the walk, not run after it, so either
+  # bound halts an unbounded backend.
+  defp read_all(impl, {max_files, max_bytes}) do
+    impl
+    |> regular_files()
+    |> Enum.reduce_while({:ok, %{}, 0, impl}, fn {path, stat}, {:ok, files, bytes, acc} ->
+      with :ok <- within(map_size(files) + 1, max_files, :max_files, path),
+           {:ok, bin, acc} <- read_bounded(acc, path, stat, bytes, max_bytes) do
+        {:cont, {:ok, Map.put(files, path, bin), bytes + byte_size(bin), acc}}
+      else
+        {:error, %Error{}} = error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp list_files(impl, max_files) do
+    impl
+    |> regular_files()
+    |> Enum.reduce_while({:ok, %{}}, fn {path, stat}, {:ok, stats} ->
+      case within(map_size(stats) + 1, max_files, :max_files, path) do
+        :ok -> {:cont, {:ok, Map.put(stats, path, stat)}}
+        {:error, %Error{}} = error -> {:halt, error}
+      end
+    end)
+  end
+
+  # `used` is the bytes already read against `max_bytes`. stat.size is
+  # checked first so an over-limit file is never pulled into memory; the
+  # chunks are still counted because a backend's stat may under-report.
+  defp read_bounded(impl, path, %VFS.Stat{size: size}, used, max_bytes) do
+    with :ok <- within(used + size, max_bytes, :max_bytes, path),
+         {:ok, stream, impl2} <- Mountable.stream_read(impl, path, []),
+         {:ok, bin} <- drain(stream, path, used, max_bytes) do
+      {:ok, bin, impl2}
+    end
+  end
+
+  defp drain(stream, path, used, max_bytes) do
+    stream
+    |> Enum.reduce_while({:ok, [], used}, fn chunk, {:ok, chunks, total} ->
+      total = total + byte_size(chunk)
+
+      case within(total, max_bytes, :max_bytes, path) do
+        :ok -> {:cont, {:ok, [chunks, chunk], total}}
+        {:error, %Error{}} = error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, chunks, _total} -> {:ok, IO.iodata_to_binary(chunks)}
+      {:error, %Error{}} = error -> error
+    end
+  end
+
+  # Sorted so that which file crosses `:max_bytes` does not depend on
+  # map order.
+  defp compare(old, new, impls, max_bytes) do
+    init = {:ok, %{added: %{}, changed: %{}}, 0, impls}
+
+    result =
+      new
+      |> Enum.sort()
+      |> Enum.reduce_while(init, fn {path, stat}, {:ok, acc, bytes, {before, later}} ->
+        with {:ok, bin, later} <- read_bounded(later, path, stat, bytes, max_bytes),
+             bytes = bytes + byte_size(bin),
+             {:ok, verdict, bytes, before} <-
+               verdict(Map.get(old, path), stat, bin, {before, path}, bytes, max_bytes) do
+          {:cont, {:ok, record(acc, verdict, path, bin), bytes, {before, later}}}
+        else
+          {:error, %Error{}} = error -> {:halt, error}
+        end
+      end)
+
+    with {:ok, acc, bytes, impls} <- result do
+      removed = old |> Map.drop(Map.keys(new)) |> Map.keys() |> Enum.sort()
+      {:ok, Map.put(acc, :removed, removed), bytes, impls}
+    end
+  end
+
+  defp verdict(nil, _new_stat, _new_bin, {before, _path}, bytes, _max_bytes) do
+    {:ok, :added, bytes, before}
+  end
+
+  defp verdict(%VFS.Stat{size: old}, %VFS.Stat{size: new}, _new_bin, {before, _path}, bytes, _max)
+       when old != new do
+    {:ok, :changed, bytes, before}
+  end
+
+  defp verdict(old_stat, _new_stat, new_bin, {before, path}, bytes, max_bytes) do
+    with {:ok, old_bin, before} <- read_bounded(before, path, old_stat, bytes, max_bytes) do
+      verdict = if old_bin == new_bin, do: :unchanged, else: :changed
+      {:ok, verdict, bytes + byte_size(old_bin), before}
+    end
+  end
+
+  defp record(acc, :unchanged, _path, _bin), do: acc
+  defp record(acc, key, path, bin), do: Map.update!(acc, key, &Map.put(&1, path, bin))
 
   # ── telemetry helpers ─────────────────────────────────────────────────────
 
