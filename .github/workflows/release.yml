@@ -1,0 +1,167 @@
+name: Publish to Hex.pm
+
+# Runs only when a GitHub release is published (a draft being published
+# counts). Publishing the release is what creates the tag, so by the time
+# this runs the tag exists and points at the release commit. There is no
+# push, pull_request or workflow_dispatch trigger on purpose: the only way
+# to start a Hex publish is to publish a release.
+#
+# Two jobs. `gates` decides whether this release may be published and runs
+# every check; it never sees the Hex key. `publish` starts from a fresh
+# checkout of the tag, fetches only what publishing needs, and is the only
+# place the key exists, so nothing that test code or a test-only dependency
+# wrote to `_build` or `deps` is present in the job that holds it.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+# One publish at a time, and never cancel one that has started.
+concurrency:
+  group: hex-publish
+  cancel-in-progress: false
+
+# Keep this pair equal to the "current stable" leg of the ci.yml matrix, the
+# leg that also builds the docs, so a release is never built on a toolchain
+# CI has not run `mix check` (which compiles with --warnings-as-errors) and
+# `mix docs --warnings-as-errors` on. Not the release-candidate leg: a
+# package should not be published from a pre-release compiler.
+env:
+  ELIXIR_VERSION: "1.18.4"
+  OTP_VERSION: "27.2"
+
+jobs:
+  gates:
+    name: may this release publish, mix check, docs
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # Full history, so the ancestry check below can see `main`.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      # A release may be created on any commit. Only a commit that is on
+      # `main` has been reviewed and has run CI, so refuse anything else
+      # before a single gate runs.
+      - name: Check the release commit is on main
+        run: |
+          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+          commit="$(git rev-parse 'HEAD^{commit}')"
+          if ! git merge-base --is-ancestor "$commit" refs/remotes/origin/main; then
+            echo "::error::release commit $commit is not an ancestor of origin/main; a release must target a commit on main"
+            exit 1
+          fi
+
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
+        with:
+          elixir-version: ${{ env.ELIXIR_VERSION }}
+          otp-version: ${{ env.OTP_VERSION }}
+
+      - run: mix deps.get
+
+      # The tag is made from the release's target commit. If that commit's
+      # mix.exs says another version, the wrong thing is about to be
+      # published. And a pre-release is a pre-release in both places or in
+      # neither: a release marked "pre-release" must have a version with a
+      # suffix (0.2.0-rc.1), and a version with a suffix must be marked
+      # "pre-release", so a release candidate is never shown as the latest
+      # release and a final version is never hidden as a pre-release.
+      - name: Check the tag, the version in mix.exs and the pre-release flag agree
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          version="$(mix run --no-start --no-compile --no-deps-check -e 'IO.puts(Mix.Project.config()[:version])')"
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::release tag $TAG does not match mix.exs version $version (expected tag v$version)"
+            exit 1
+          fi
+          case "$version" in
+            *-*) suffix=true ;;
+            *) suffix=false ;;
+          esac
+          if [ "$PRERELEASE" = "true" ] && [ "$suffix" = "false" ]; then
+            echo "::error::the release is marked pre-release but mix.exs version $version has no pre-release suffix"
+            exit 1
+          fi
+          if [ "$PRERELEASE" != "true" ] && [ "$suffix" = "true" ]; then
+            echo "::error::mix.exs version $version is a pre-release but the release is not marked pre-release"
+            exit 1
+          fi
+
+      # `mix check` is the same command CI and the pre-commit hook run:
+      # format, compile with warnings as errors, credo, dialyzer, and the
+      # tests with the 100% coverage gate.
+      - name: Build PLT
+        env:
+          MIX_ENV: test
+        run: mix dialyzer --plt
+
+      - name: Run mix check
+        env:
+          MIX_ENV: test
+        run: mix check
+
+      # ex_doc is a :dev dependency. `mix hex.publish` builds the docs again
+      # in the publish job; building them here means a docs warning stops
+      # the release before the job that holds the key starts.
+      - name: Build docs
+        env:
+          MIX_ENV: dev
+        run: mix docs --warnings-as-errors
+
+  publish:
+    name: mix hex.publish
+    needs: gates
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # The Hex key belongs in this environment as an environment secret, with
+    # required reviewers, so a workflow on a branch cannot read it and a
+    # person approves each publish. With no protection rules the job simply
+    # runs. See the prepare-release skill.
+    environment: hex
+    steps:
+      # A fresh checkout of the tag: nothing from the gates job is reused.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          persist-credentials: false
+
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
+        with:
+          elixir-version: ${{ env.ELIXIR_VERSION }}
+          otp-version: ${{ env.OTP_VERSION }}
+
+      # Publishing compiles the project and builds the docs in :dev. The
+      # test-only dependencies (one of them a git dependency) are not
+      # fetched.
+      - run: mix deps.get --only dev
+
+      # Repeated because this is a different checkout from the one the
+      # gates looked at.
+      - name: Check the tag matches the version in mix.exs
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version="$(mix run --no-start --no-compile --no-deps-check -e 'IO.puts(Mix.Project.config()[:version])')"
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::release tag $TAG does not match mix.exs version $version (expected tag v$version)"
+            exit 1
+          fi
+
+      # HEX_API_KEY is a Hex API key that may publish the :vfs package. It
+      # is in the environment of this one step and nowhere else.
+      - name: Publish
+        env:
+          HEX_API_KEY: ${{ secrets.HEX_API_KEY }}
+        run: |
+          if [ -z "$HEX_API_KEY" ]; then
+            echo "::error::the HEX_API_KEY secret is not set in the hex environment (or the repository)"
+            exit 1
+          fi
+          mix hex.publish --yes
