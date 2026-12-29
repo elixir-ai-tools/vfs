@@ -3147,10 +3147,6 @@ defmodule VFS.ContractsTest do
     end
   end
 
-  # `strict: false` is the walk `contents/2` and `diff/3` did before
-  # they were strict: the answers below are wrong, and the caller asked
-  # for them.
-
   # The strict option must not change what a walk without it does. The
   # reference below is the mount table's walk as it was before the
   # option existed, written out again from stat/2 and readdir/2: every
@@ -3214,6 +3210,53 @@ defmodule VFS.ContractsTest do
         end
 
         _ = drain_calls()
+      end
+    end
+
+    property "where no mount is related to the root, opts are not read: any term is an empty walk" do
+      nested = VFS.mount(VFS.new(), "/m", VFS.new())
+      elsewhere = VFS.mount(VFS.new(), "/a", VFS.Memory.new(%{"/f" => "1"}))
+
+      check all opts <-
+                  one_of([
+                    term(),
+                    member_of([
+                      %{},
+                      nil,
+                      :strict,
+                      "x",
+                      [{:max_depth, 1} | :tail],
+                      [:strict],
+                      [1, 2]
+                    ]),
+                    member_of([[strict: false], [strict: true], [max_depth: 1, strict: 1]])
+                  ]),
+                {fs, root} <-
+                  member_of([{VFS.new(), "/"}, {nested, "/"}, {nested, "/m"}, {elsewhere, "/b"}]) do
+        strict? =
+          is_list(opts) and not List.improper?(opts) and
+            match?({:strict, v} when v not in [false, nil], List.keyfind(opts, :strict, 0))
+
+        if strict? and root == "/b" do
+          assert [{:error, %VFS.Error{kind: :enoent, path: "/b"}}] =
+                   fs |> VFS.Mountable.walk(root, opts) |> Enum.to_list()
+        else
+          assert [] == fs |> VFS.Mountable.walk(root, opts) |> Enum.to_list()
+        end
+      end
+    end
+
+    test "contents/2 and diff/3 with strict: false skip an error element a backend's own walk yields unasked" do
+      mem = VFS.Memory.new(%{"/pub" => "p"})
+      {:ok, stat, _} = VFS.stat(mem, "/pub")
+
+      unasked =
+        VFS.Test.CannedWalk.new(mem, [{:error, VFS.Error.new(:eio, path: "/gone")}, {"/pub", stat}])
+
+      for fs <- [unasked, VFS.mount(VFS.new(), "/", unasked)] do
+        assert {:ok, %{"/pub" => "p"}, _} = VFS.contents(fs, strict: false)
+        assert {:ok, %{added: %{}, changed: %{}, removed: []}, _} = VFS.diff(fs, fs, strict: false)
+        assert {:error, %VFS.Error{kind: :eio, path: "/gone"}} = VFS.contents(fs)
       end
     end
 
@@ -3488,6 +3531,7 @@ defmodule VFS.ContractsTest do
   # conformance suite is where such a backend is caught (see "strict:
   # true reports a root that does not exist").
   describe "known limitation: a native walk/3 that ignores strict: true is not detected" do
+    @tag :known_limitation
     test "contents/2 succeeds without the files the native walk left out" do
       denied =
         VFS.Test.DeniedDir.new(VFS.Memory.new(%{"/pub" => "p", "/secret/k" => "v"}), ["/secret"])
@@ -3907,8 +3951,6 @@ defmodule VFS.ContractsTest do
       0 -> []
     end
   end
-
-  # A Memory seed with directories, and a non-empty choice of them (the
 
   # A Memory seed with directories, and a non-empty choice of them (the
   # root included) whose `readdir/2` will be refused.

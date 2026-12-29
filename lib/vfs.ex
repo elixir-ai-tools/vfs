@@ -985,8 +985,9 @@ defmodule VFS do
   >   * the backend's `stat/2` of `/x` is `:enoent` or `:enotdir` (an
   >     object store with keys under `x/` and no entry for `x`): the
   >     walk root is dropped as "nothing there" and `/x/f` is not walked;
-  >   * the backend's `stat/2` of `/x` says "regular file": the file is
-  >     hidden by the mount below, and nothing under it is walked;
+  >   * the backend's `stat/2` of `/x` says it is not a directory (a
+  >     regular file, a symlink, anything else): that entry is hidden by
+  >     the mount below, and nothing under it is walked;
   >   * the listing of the directory above leaves `x` out.
   >
   > If the backend's `stat/2` of `/x` fails with any other kind
@@ -1029,10 +1030,13 @@ defmodule VFS do
   end
 
   @doc """
-  Read every regular file into a map of absolute path to contents.
+  Read the regular files a walk yields into a map of absolute path to
+  contents.
 
-  The namespace is exactly the one `walk/3` yields and `read_file/2` can
-  reach: across mounts, with a path shadowed by a longer mount left out.
+  The namespace is the one `walk/3` yields from `/`: across mounts, with
+  a path shadowed by a longer mount left out. Every path in the map is
+  one `read_file/2` reads; see "Complete, or an error" for the files
+  `read_file/2` reads that a walk does not yield.
   Directories are not listed, so an empty directory does not appear, and
   neither do symlinks or other non-regular entries.
 
@@ -1057,7 +1061,7 @@ defmodule VFS do
       says `:enoent` or leaves a name out while reads under it work);
     * in a mount table, files of a backend under a directory with a
       mount below it, when that backend's `stat/2` of the directory is
-      `:enoent` or `:enotdir`, or says "regular file", or the listing
+      `:enoent` or `:enotdir`, or says it is not a directory, or the listing
       above leaves the directory out, **even though `readdir/2` through
       the table lists them**. See "Mount tables" in `walk/3`.
 
@@ -1478,7 +1482,15 @@ defmodule VFS do
   #
   # A strict walk yields `{:error, %VFS.Error{}}` for what it could not
   # list; the first one fails the whole call.
-  defp entries(impl, strict?), do: Mountable.walk(impl, "/", include_dirs: true, strict: strict?)
+  defp entries(impl, true), do: Mountable.walk(impl, "/", include_dirs: true, strict: true)
+
+  # A backend's own walk must not yield an error element unasked; one
+  # that does is not allowed to fail the lenient call.
+  defp entries(impl, false) do
+    impl
+    |> Mountable.walk("/", include_dirs: true, strict: false)
+    |> Stream.reject(&match?({:error, %Error{}}, &1))
+  end
 
   # Reads are interleaved with the walk, not run after it, so
   # `:max_bytes` fires on the first file that crosses it instead of
@@ -1920,7 +1932,7 @@ defimpl VFS.Mountable, for: VFS do
       end)
 
     case inner_streams do
-      [] -> nothing_mounted(p, VFS.Default.strict?(opts))
+      [] -> nothing_mounted(p, opts)
       _ -> Stream.concat(inner_streams)
     end
   end
@@ -2037,8 +2049,17 @@ defimpl VFS.Mountable, for: VFS do
   # walking all of it leaves nothing unlisted. That holds wherever the
   # empty table is itself mounted, since the table above it walks it
   # from this root.
-  defp nothing_mounted(p, true) when p != "/", do: [{:error, Error.new(:enoent, path: p)}]
-  defp nothing_mounted(_p, _strict?), do: []
+  #
+  # No backend is called on this path, so nothing has checked `opts`,
+  # and a walk here has never read them: anything that is not a list
+  # asking for strictness is the lenient, empty walk.
+  defp nothing_mounted("/", _opts), do: []
+
+  defp nothing_mounted(p, opts) do
+    if is_list(opts) and not List.improper?(opts) and VFS.Default.strict?(opts),
+      do: [{:error, Error.new(:enoent, path: p)}],
+      else: []
+  end
 
   # Walk a single mount and prefix its emissions with the mountpoint,
   # then drop any emission that the mount-table's longest-prefix routing

@@ -165,6 +165,11 @@ defprotocol VFS.Mountable do
   (what `use VFS.Skeleton` gives) does; `VFS.Default.strict?/1` reads
   the option. The conformance suite in this repository's tests checks it.
 
+  An impl yields error elements **only when `:strict` is truthy**.
+  Without it every element is a `{path, %VFS.Stat{}}` tuple: callers of
+  a lenient walk match that shape alone, and an error element they did
+  not ask for is counted and passed on as if it were an entry.
+
   Returns a bare `t:Enumerable.t/0`, not a `{:ok, _, t}` tuple. Cache state
   populated during enumeration does not escape; call `materialize/2` first
   for agent loops that re-touch files after a walk.

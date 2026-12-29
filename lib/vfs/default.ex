@@ -144,6 +144,10 @@ defmodule VFS.Default do
   # must not turn it into a crash of a different class, so it is `:eio`.
   # The reason itself is not printed: it is a backend's term, and error
   # messages reach end users.
+  #
+  # Public and specced over `term` on purpose: as a `defp`, Dialyzer
+  # infers from the protocol's specs that the reason is always a
+  # `%VFS.Error{}` and rejects the second clause as unreachable.
   @doc false
   @spec __walk_error__(term, VFS.Mountable.path()) :: VFS.Error.t()
   def __walk_error__(%VFS.Error{} = err, path), do: VFS.Error.put_path(err, path)
