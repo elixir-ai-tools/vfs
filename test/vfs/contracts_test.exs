@@ -438,27 +438,74 @@ defmodule VFS.ContractsTest do
   # CONTRACT: rename/3 moves one file within one mount
   # ─────────────────────────────────────────────────────────────────────
   describe "rename/3 — moves within a mount, :exdev across mounts" do
-    property "any sequence of renames matches a plain map of binaries" do
-      paths = ["/a", "/b", "/d/c", "/d/e"]
+    # Paths where one can be a prefix of another, so a rename can meet a
+    # directory (:eisdir) or a file where a directory is needed (:enotdir).
+    # Run on a bare backend and through a mount table (prefix "/m").
+    for {label, prefix} <- [{"a bare VFS.Memory", ""}, {"a mount table", "/m"}] do
+      property "any sequence of writes and renames on #{label} matches a plain map of binaries" do
+        prefix = unquote(prefix)
+        paths = Enum.map(["/a", "/a/b", "/a/b/c", "/b", "/d/c"], &(prefix <> &1))
 
-      check all seed <- map_of(member_of(paths), binary(max_length: 6), max_length: 3),
-                moves <- list_of(tuple({member_of(paths), member_of(paths)}), max_length: 12),
-                max_runs: 100 do
-        {fs, model} =
-          Enum.reduce(moves, {VFS.Memory.new(seed), seed}, fn {from, to}, {fs, model} ->
-            case {VFS.rename(fs, from, to), Map.fetch(model, from)} do
-              {{:ok, fs}, {:ok, bytes}} -> {fs, model |> Map.delete(from) |> Map.put(to, bytes)}
-              {{:error, %VFS.Error{kind: :enoent}}, :error} -> {fs, model}
-            end
-          end)
+        start =
+          if prefix == "",
+            do: VFS.Memory.new(),
+            else: VFS.mount(VFS.new(), prefix, VFS.Memory.new())
 
-        walked = fs |> VFS.walk("/") |> Enum.map(&elem(&1, 0)) |> Enum.sort()
-        assert walked == model |> Map.keys() |> Enum.sort()
+        op =
+          one_of([
+            tuple({constant(:write), member_of(paths), binary(max_length: 6)}),
+            tuple({constant(:rename), member_of(paths), member_of(paths)})
+          ])
 
-        for {path, expected} <- model do
-          assert {:ok, ^expected, _} = VFS.read_file(fs, path)
+        check all ops <- list_of(op, max_length: 20), max_runs: 200 do
+          {fs, model} =
+            Enum.reduce(ops, {start, %{}}, fn op, {fs, model} ->
+              {result, expected} =
+                case op do
+                  {:write, path, bytes} ->
+                    {VFS.write_file(fs, path, bytes), model_write(model, path, bytes)}
+
+                  {:rename, from, to} ->
+                    {VFS.rename(fs, from, to), model_rename(model, from, to)}
+                end
+
+              case {result, expected} do
+                {{:ok, fs}, {:ok, model}} ->
+                  {fs, model}
+
+                {{:error, %VFS.Error{kind: kind}}, {:error, kind}} ->
+                  {fs, model}
+
+                {got, _} ->
+                  flunk(
+                    "#{inspect(op)} on #{inspect(model)}: got #{inspect(got)}, " <>
+                      "the model predicts #{inspect(expected)}"
+                  )
+              end
+            end)
+
+          walked = fs |> VFS.walk("/") |> Enum.map(&elem(&1, 0)) |> Enum.sort()
+          assert walked == model |> Map.keys() |> Enum.sort()
+
+          for {path, expected} <- model do
+            assert {:ok, ^expected, _} = VFS.read_file(fs, path)
+          end
         end
       end
+    end
+
+    test "a target whose ancestor is a file returns :enotdir and keeps the source" do
+      fs = VFS.Memory.new(%{"/a" => "body", "/f" => "file"})
+
+      assert {:error, %VFS.Error{kind: :enotdir, path: "/f/x"}} = VFS.rename(fs, "/a", "/f/x")
+      assert {:ok, "body", _} = VFS.read_file(fs, "/a")
+    end
+
+    test "a file moved under itself (/a to /a/b) returns :enotdir and keeps the source" do
+      fs = VFS.Memory.new(%{"/a" => "body"})
+
+      assert {:error, %VFS.Error{kind: :enotdir, path: "/a/b"}} = VFS.rename(fs, "/a", "/a/b")
+      assert {:ok, "body", _} = VFS.read_file(fs, "/a")
     end
 
     test "across mounts returns :exdev and changes nothing" do
@@ -474,6 +521,93 @@ defmodule VFS.ContractsTest do
     test "to a path no mount owns returns :exdev" do
       fs = VFS.new() |> VFS.mount("/repo", VFS.Memory.new(%{"/a" => "x"}))
       assert {:error, %VFS.Error{kind: :exdev}} = VFS.rename(fs, "/repo/a", "/elsewhere/a")
+    end
+
+    test ":exdev carries the outermost mountpoint that owns the target, nil when none does" do
+      inner =
+        VFS.new()
+        |> VFS.mount("/svc", VFS.Test.AppService.new(%{"/a" => "s"}))
+        |> VFS.mount("/mem", VFS.Memory.new())
+
+      fs = mixed_mounts() |> VFS.mount("/n", inner)
+      {:ok, fs} = VFS.write_file(fs, "/a", "body")
+
+      assert {:error, %VFS.Error{kind: :exdev, path: "/svc/b", mount: "/svc"}} =
+               VFS.rename(fs, "/a", "/svc/b")
+
+      assert {:error, %VFS.Error{kind: :exdev, path: "/b", mount: "/"}} =
+               VFS.rename(fs, "/n/svc/a", "/b")
+
+      # Between two mounts of the nested table: the outer mountpoint, as
+      # for every other error that table reports.
+      assert {:error, %VFS.Error{kind: :exdev, path: "/n/mem/b", mount: "/n"}} =
+               VFS.rename(fs, "/n/svc/a", "/n/mem/b")
+
+      # The nested table has no mount for "/other", the outer one still owns it.
+      assert {:error, %VFS.Error{kind: :exdev, path: "/n/other/b", mount: "/n"}} =
+               VFS.rename(fs, "/n/svc/a", "/n/other/b")
+
+      rootless = VFS.new() |> VFS.mount("/repo", VFS.Memory.new(%{"/a" => "x"}))
+
+      assert {:error, %VFS.Error{kind: :exdev, path: "/elsewhere/a", mount: nil}} =
+               VFS.rename(rootless, "/repo/a", "/elsewhere/a")
+    end
+
+    # LIMIT, pinned so it cannot change silently: the same-mount check
+    # follows `%VFS{}` mount tables only. A mount table held inside any
+    # other struct is opaque to it (seeing inside would take a protocol
+    # change), so a rename between that table's mounts is carried out as a
+    # write and a remove instead of returning :exdev.
+    test "a mount table inside a wrapper struct is treated as one mount: no :exdev" do
+      table =
+        VFS.new()
+        |> VFS.mount("/", VFS.Memory.new(%{"/a" => "body"}))
+        |> VFS.mount("/svc", VFS.Test.AppService.new())
+
+      assert {:error, %VFS.Error{kind: :exdev}} = VFS.rename(table, "/a", "/svc/a")
+
+      wrapped = VFS.Test.PassThrough.new(table)
+      assert {:ok, wrapped} = VFS.rename(wrapped, "/a", "/svc/a")
+      assert {:ok, "body", wrapped} = VFS.read_file(wrapped, "/svc/a")
+      assert {false, _} = VFS.exists?(wrapped, "/a")
+
+      # Mounting the wrapper changes nothing: the outer table sees one mount.
+      outer = VFS.new() |> VFS.mount("/w", VFS.Test.PassThrough.new(table))
+      assert {:ok, outer} = VFS.rename(outer, "/w/a", "/w/svc/a")
+      assert {:ok, "body", _} = VFS.read_file(outer, "/w/svc/a")
+    end
+
+    property "adversarial inputs: any from/to gives a result tuple or the malformed-path ArgumentError" do
+      seed = %{"/a" => "x", "/d/e" => "y"}
+      table = VFS.new() |> VFS.mount("/", VFS.Memory.new(seed)) |> VFS.mount("/m", VFS.Memory.new())
+
+      path =
+        one_of([
+          member_of(["/a", "/d", "/d/e", "/m/x", "/", "a", ""]),
+          normalized_path_gen(),
+          string(:printable),
+          map(binary(), &("/" <> &1)),
+          binary(),
+          term()
+        ])
+
+      check all from <- path,
+                to <- path,
+                fs <- member_of([VFS.Memory.new(seed), table]),
+                max_runs: 150 do
+        if absolute?(from) and absolute?(to) do
+          case VFS.rename(fs, from, to) do
+            {:ok, fs} -> assert is_struct(fs)
+            {:error, %VFS.Error{kind: kind}} -> assert kind in [:enoent, :eisdir, :enotdir, :exdev]
+          end
+        else
+          # The same error the other helpers raise for the same path.
+          bad = if absolute?(from), do: to, else: from
+          expected = assert_raise ArgumentError, fn -> VFS.read_file(fs, bad) end
+          raised = assert_raise ArgumentError, fn -> VFS.rename(fs, from, to) end
+          assert raised.message == expected.message
+        end
+      end
     end
 
     test "within one mount of a mount table, nested tables included" do
@@ -897,6 +1031,41 @@ defmodule VFS.ContractsTest do
           do: b
 
     paths -- bad
+  end
+
+  defp absolute?(path), do: is_binary(path) and String.starts_with?(path, "/")
+
+  # What VFS.Memory does with a write, on a plain map of path => bytes.
+  defp model_write(model, path, bytes) do
+    cond do
+      model_dir?(model, path) -> {:error, :eisdir}
+      model_ancestor_file?(model, path) -> {:error, :enotdir}
+      true -> {:ok, Map.put(model, path, bytes)}
+    end
+  end
+
+  # rename/3's contract on the same map: the source is checked first, a
+  # rename onto itself changes nothing, then the target is checked as a
+  # write would check it.
+  defp model_rename(model, from, to) do
+    case Map.fetch(model, from) do
+      {:ok, _} when from == to ->
+        {:ok, model}
+
+      {:ok, bytes} ->
+        with {:ok, model} <- model_write(model, to, bytes), do: {:ok, Map.delete(model, from)}
+
+      :error ->
+        if model_dir?(model, from), do: {:error, :eisdir}, else: {:error, :enoent}
+    end
+  end
+
+  defp model_dir?(model, path) do
+    Enum.any?(Map.keys(model), &String.starts_with?(&1, path <> "/"))
+  end
+
+  defp model_ancestor_file?(model, path) do
+    Enum.any?(Map.keys(model), &String.starts_with?(path, &1 <> "/"))
   end
 
   # Two writable backends of different kinds and a read-only one.

@@ -216,18 +216,38 @@ defmodule VFS do
     * Both paths must be owned by the same mount. Across mounts the
       result is `{:error, %VFS.Error{kind: :exdev}}` and nothing changes:
       copy and remove yourself if a move that is not atomic is acceptable.
+      A target that no mount owns is `:exdev` too. The error's `:mount` is
+      the outermost mountpoint that owns `to`, or `nil` when none does.
     * Renaming a file onto itself leaves it in place.
     * Directories are not moved: a directory at `from` or at `to` is
       `:eisdir`.
+    * The moved file's `mtime` is the time of the move.
 
-  It is a write of `to` followed by a remove of `from`. The returned state
-  has both or, on error, the state you passed in still has neither, so
-  for a backend whose state is the value you hold (`VFS.Memory`) the move
-  is atomic. A backend with effects outside its struct can be left with
-  the file at both paths if the remove fails. The moved file's `mtime` is
-  the time of the move.
+  ## What "the same mount" can see
 
-  Telemetry: `[:vfs, :rename, :start | :stop]` with `%{from, to, impl}`.
+  The check follows mount tables: a `%VFS{}`, and a `%VFS{}` mounted
+  directly inside another. It cannot see inside any other struct. If a
+  mount table is held by a wrapper (a read-only or overlay struct of your
+  own, say), the wrapper counts as a single mount, and a rename between
+  two mounts of the table inside it does not return `:exdev`: it is
+  carried out as a write and a remove, like any other rename.
+
+  ## Atomicity
+
+  A rename is a write of `to` followed by a remove of `from`. What an
+  error leaves behind depends on where the backend keeps its data:
+
+    * In the value you hold (`VFS.Memory`, a mount table of such
+      backends). An error returns no new value, and the value you passed
+      in is untouched: it still has the file at `from`, and whatever was
+      at `to` before. The move is all or nothing.
+    * Outside its struct (a database, a remote store). If the write
+      succeeds and the remove then fails, the write is not undone: the
+      file is at both `from` and `to`, and a file that was at `to` before
+      has already been replaced, its old content gone.
+
+  Telemetry: `[:vfs, :rename, :start | :stop | :exception]` with
+  `%{from, to, impl}`.
 
   ## Examples
 
@@ -263,7 +283,7 @@ defmodule VFS do
           {:ok, impl}
 
         mount_chain(impl, from) != mount_chain(impl, to) ->
-          {:error, Error.new(:exdev, path: to)}
+          {:error, Error.new(:exdev, path: to, mount: owning_mount(impl, to))}
 
         true ->
           content = stream |> Enum.to_list() |> IO.iodata_to_binary()
@@ -275,8 +295,13 @@ defmodule VFS do
     end
   end
 
-  # The mountpoints that route `path`, outermost first: one per nested
-  # mount table. Two paths share a backend exactly when these are equal.
+  # The mountpoints that route `path`, outermost first: one per mount
+  # table, for tables nested directly in one another. Equal chains mean
+  # the same backend only as far as this can see: it stops at the first
+  # struct that is not a `%VFS{}`, so a mount table held inside a wrapper
+  # struct counts as one mount (the protocol has no op to ask a wrapper
+  # what it holds). `rename/3` documents this limit; a test in
+  # contracts_test.exs pins it.
   defp mount_chain(%__MODULE__{} = vfs, path) do
     case __resolve__(vfs, path) do
       {:ok, mp, sub, backend} -> [mp | mount_chain(backend, sub)]
@@ -285,6 +310,16 @@ defmodule VFS do
   end
 
   defp mount_chain(_backend, _path), do: []
+
+  # The outermost mountpoint that owns `path`, as the mount table attaches
+  # to every other error. Only reached with a `%VFS{}`: the chains of a
+  # bare backend are both `[]` and never differ.
+  defp owning_mount(%__MODULE__{} = vfs, path) do
+    case __resolve__(vfs, path) do
+      {:ok, mp, _sub, _backend} -> mp
+      :no_mount -> nil
+    end
+  end
 
   @doc """
   Create directory at `path`.

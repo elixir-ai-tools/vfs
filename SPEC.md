@@ -10,6 +10,10 @@ A new library that replaces `feat/mountable-virtual-filesystem-core` in `just_ba
 >
 > **Amended 2026-06-10** (pre-0.1.0 release): code sketches below were written before implementation and have been updated to match the shipped surface — the 10-callback protocol, `%VFS.Error{}` struct returns (the draft used bare atoms), the trimmed capability set, and no `grep`/`glob`/`cp`/`mv` helpers in the library (consumer-side compositions). The decision table and rationale are original. Where this document and the code disagree, that is a bug — see CLAUDE.md.
 >
+> **Amended 2026-12-29** (0.1.1, issue #4): additions to the `VFS` helper layer, none to the protocol's ten callbacks.
+> (2) `VFS.rename/3`: a write then a remove within one mount, `:exdev` across mounts, files only; no capability, since a native rename has no protocol entry point without a new callback.
+> New telemetry event `[:vfs, :rename, _]`. This narrows the 2026-06-10 note above: `cp` stays a consumer-side composition, `mv` of a single file is now `VFS.rename/3`.
+>
 > | Decision | Choice |
 > |---|---|
 > | Protocol name | `VFS.Mountable` (renamed from `VFS.Filesystem` per Dave — "filesystem" is overloaded) |
@@ -25,10 +29,6 @@ A new library that replaces `feat/mountable-virtual-filesystem-core` in `just_ba
 > | Cross-backend pushdown | Deferred to optional secondary protocols (e.g. `VFS.Searchable`, `VFS.ContentAddressed`) when a pattern recurs. v1 has none. |
 > | Read/write protocol | Single combined protocol; not split. Read-only-ness is a `capabilities/1` property. |
 > | Runtime deps | `:telemetry` only (effectively-stdlib in Elixir; required for the agent-loop observability story). |
-> **Amended 2026-12-29** (0.1.1, issue #4): additions to the `VFS` helper layer, none to the protocol's ten callbacks.
-> (2) `VFS.rename/3`: a write then a remove within one mount, `:exdev` across mounts, files only; no capability, since a native rename has no protocol entry point without a new callback.
-> New telemetry event `[:vfs, :rename, _]`. This narrows the 2026-06-10 note above: `cp` stays a consumer-side composition, `mv` of a single file is now `VFS.rename/3`.
->
 > | Cut from v0.1 protocol | `lstat`, `readlink`, `symlink`, `link`, `chmod`, `append_file` — no v1 backend uses them; YAGNI. Add when there's a real consumer. |
 > | `VFS.Git` | **Not in this library.** Lives as `defimpl VFS.Mountable, for: Exgit.Repository` inside `:exgit`. |
 > | `VFS.Overlay` / `VFS.ReadOnly` | **Not stock impls.** Documented as worked examples; users compose when needed. |
