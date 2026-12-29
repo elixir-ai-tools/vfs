@@ -14,6 +14,8 @@ defmodule VFS.Default do
 
     * `:max_depth`     — `:infinity` (default) or a non-neg integer
     * `:include_dirs`  — emit directory entries themselves (default `false`)
+    * `:strict`        — report what cannot be listed instead of skipping
+                         it (default `false`; see "Errors")
 
   ## Laziness contract
 
@@ -32,21 +34,54 @@ defmodule VFS.Default do
 
   ## Errors
 
-  Errors during traversal (e.g. a `readdir` that fails because the
-  directory was deleted between calls) are silent — the offending
-  subtree is skipped and walk continues. Callers needing strict error
-  surfacing should `stat` the root first or compose their own walk.
+  By default errors during traversal are silent: a directory whose
+  `readdir/2` fails and an entry whose `stat/2` fails (the root
+  included) are skipped, and the walk continues. What it yields is then
+  what could be listed, which is not always what is there.
+
+  With `strict: true` each of those is yielded as
+  `{:error, %VFS.Error{}}`, in the place the skipped entries would have
+  taken, and the walk still continues. The error is the backend's, with
+  `:path` set to the path that could not be listed or stat'ed (a reason
+  that is not a `%VFS.Error{}` is reported as `:eio` at that path). A
+  directory that `:max_depth` keeps the walk out of is never read, so it
+  is never reported. Any value other than `false` and `nil` is strict.
+
+      iex> mem = VFS.Memory.new(%{"/a" => "1"})
+      iex> [{:error, err}] = mem |> VFS.Default.walk("/nope", strict: true) |> Enum.to_list()
+      iex> {err.kind, err.path}
+      {:enoent, "/nope"}
+      iex> mem |> VFS.Default.walk("/nope", []) |> Enum.to_list()
+      []
 
   Cache state populated during enumeration does not escape — see the
   cache-eviction caveat in `VFS.Mountable`.
   """
-  @spec walk(VFS.Mountable.t(), VFS.Mountable.path(), keyword) :: Enumerable.t()
+  @spec walk(VFS.Mountable.t(), VFS.Mountable.path(), keyword) ::
+          Enumerable.t({VFS.Mountable.path(), VFS.Stat.t()} | {:error, VFS.Error.t()})
   def walk(impl, root, opts) do
-    max_depth = Keyword.get(opts, :max_depth, :infinity)
-    include_dirs = Keyword.get(opts, :include_dirs, false)
-
-    walk_at(impl, root, 0, max_depth, include_dirs)
+    walk_at(impl, root, 0, %{
+      max_depth: Keyword.get(opts, :max_depth, :infinity),
+      include_dirs: Keyword.get(opts, :include_dirs, false),
+      strict: strict?(opts)
+    })
   end
+
+  @doc """
+  Whether walk options ask for a strict walk: `:strict` is present and
+  neither `false` nor `nil`. Read by truthiness because options arrive
+  from tool calls, and guessing "lenient" for `strict: 1` would be the
+  silent wrong answer. For a backend that implements `walk/3` itself.
+
+  ## Examples
+
+      iex> VFS.Default.strict?(strict: true)
+      true
+      iex> VFS.Default.strict?(max_depth: 2)
+      false
+  """
+  @spec strict?(keyword) :: boolean
+  def strict?(opts), do: Keyword.get(opts, :strict, false) not in [false, nil]
 
   # Recursive Stream-returning walk. Each call:
   #
@@ -55,43 +90,69 @@ defmodule VFS.Default do
   #   - For a directory: returns a `Stream.concat` of (a) optional
   #     self-emission and (b) `Stream.flat_map` over the readdir output,
   #     calling `walk_at` recursively for each child.
-  #   - For an error (incl. depth cap or readdir failure): returns `[]`.
+  #   - For a depth cap: returns `[]`.
+  #   - For a stat or readdir failure: `[]`, or the error when strict.
   #
   # Critically: `Stream.flat_map` is lazy. Each child is realized only
   # when the consumer demands the next item. That is what makes walk
   # compose with `Stream.take/2` over an unbounded readdir.
-  defp walk_at(impl, path, depth, max_depth, include_dirs) do
+  defp walk_at(impl, path, depth, opts) do
     case VFS.Mountable.stat(impl, path) do
       {:ok, %VFS.Stat{type: :directory} = stat, _impl2} ->
-        directory_stream(impl, path, depth, max_depth, include_dirs, stat)
+        directory_stream(impl, path, depth, opts, stat)
 
       {:ok, stat, _impl2} ->
         [{path, stat}]
 
-      {:error, _reason} ->
-        []
+      {:error, reason} ->
+        skipped(reason, path, opts)
     end
   end
 
-  defp directory_stream(impl, path, depth, max_depth, include_dirs, stat) do
-    self_emission = if include_dirs, do: [{path, stat}], else: []
+  defp directory_stream(impl, path, depth, opts, stat) do
+    self_emission = if opts.include_dirs, do: [{path, stat}], else: []
 
-    if depth_ok?(depth, max_depth) do
+    if depth_ok?(depth, opts.max_depth) do
       case VFS.Mountable.readdir(impl, path) do
         {:ok, names, _impl} ->
           children =
             Stream.flat_map(names, fn name ->
-              walk_at(impl, VFS.Path.join(path, name), depth + 1, max_depth, include_dirs)
+              walk_at(impl, VFS.Path.join(path, name), depth + 1, opts)
             end)
 
           Stream.concat(self_emission, children)
 
-        {:error, _} ->
-          self_emission
+        {:error, reason} ->
+          # self_emission is at most one element; ++ is constant.
+          # vfs:audit-ok
+          self_emission ++ skipped(reason, path, opts)
       end
     else
       self_emission
     end
+  end
+
+  defp skipped(_reason, _path, %{strict: false}), do: []
+  defp skipped(reason, path, %{strict: true}), do: [{:error, __walk_error__(reason, path)}]
+
+  # The error a strict walk yields for `path`, from what `stat/2` or
+  # `readdir/2` returned. The walker's own path replaces whatever the
+  # backend put in the error: it is the path the caller can act on.
+  #
+  # A reason that is not a `%VFS.Error{}` breaks the protocol's
+  # contract. The lenient walk has always skipped it; the strict one
+  # must not turn it into a crash of a different class, so it is `:eio`.
+  # The reason itself is not printed: it is a backend's term, and error
+  # messages reach end users.
+  @doc false
+  @spec __walk_error__(term, VFS.Mountable.path()) :: VFS.Error.t()
+  def __walk_error__(%VFS.Error{} = err, path), do: VFS.Error.put_path(err, path)
+
+  def __walk_error__(_not_an_error_struct, path) do
+    VFS.Error.new(:eio,
+      path: path,
+      message: ":eio: the backend returned an error that is not a %VFS.Error{}"
+    )
   end
 
   @doc """

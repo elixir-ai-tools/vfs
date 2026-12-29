@@ -147,6 +147,23 @@ defprotocol VFS.Mountable do
 
     * `:max_depth`        — `:infinity` (default) or non-neg integer
     * `:include_dirs`     — emit directory entries themselves (default `false`)
+    * `:strict`           — report what cannot be listed (default `false`)
+
+  By default a directory whose `readdir/2` fails and an entry whose
+  `stat/2` fails are skipped silently. With `strict: true` (any value
+  but `false` and `nil`) the walk yields `{:error, %VFS.Error{}}` in
+  their place, with `:path` naming the directory or entry, and carries
+  on; it never raises for them. Every other element is what the lenient
+  walk yields. Consumers match `{:error, %VFS.Error{}}` first: a loose
+  `{path, _}` pattern takes `:error` for a path, and a comprehension
+  over `{path, %VFS.Stat{}}` drops the errors silently.
+
+  **An impl with its own `walk/3` must honour `:strict`**: yield an
+  error element for anything under `root` it cannot list, `root` itself
+  included, instead of leaving it out. `VFS.contents/2` and `VFS.diff/3`
+  rely on it to return a complete answer or an error. `VFS.Default.walk/3`
+  (what `use VFS.Skeleton` gives) does; `VFS.Default.strict?/1` reads
+  the option. The conformance suite in this repository's tests checks it.
 
   Returns a bare `t:Enumerable.t/0`, not a `{:ok, _, t}` tuple. Cache state
   populated during enumeration does not escape; call `materialize/2` first
@@ -163,7 +180,7 @@ defprotocol VFS.Mountable do
   longest-prefix shadowing — paths reachable only through a shadowed
   prefix are not yielded, matching `read_file/2`'s point-lookup behavior.
   """
-  @spec walk(t, path, keyword) :: Enumerable.t({path, VFS.Stat.t()})
+  @spec walk(t, path, keyword) :: Enumerable.t({path, VFS.Stat.t()} | {:error, VFS.Error.t()})
   def walk(impl, root, opts)
 
   # ── eager prefetch lever for lazy backends ──

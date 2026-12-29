@@ -27,6 +27,18 @@ Lazy backends (e.g. an exgit-backed mount that fetches blobs on demand) populate
 
 The one exception is `walk/3`, which returns a bare `Enumerable.t()` — cache state populated *during* enumeration does not escape (see SPEC §"The cache-eviction caveat"). For agent loops that re-touch the same files after a walk, call `materialize/2` first.
 
+## `walk/3` is lenient unless `strict: true`
+
+By default `walk/3` skips a directory whose `readdir/2` fails and an entry whose `stat/2` fails, silently. With `strict: true` it yields `{:error, %VFS.Error{}}` in their place (path in the caller's view, mount attached by the dispatcher) and carries on — a **tagged element, never a raise**, so the mount table remaps it with a plain `Stream.flat_map` and nothing needs `try/rescue`. Code that consumes a strict walk matches both element shapes.
+
+- `VFS.contents/2` and `VFS.diff/3` walk strictly by default: an unlistable directory fails the call. `strict: false` is the opt-out.
+- A backend with its own `walk/3` **must honour `:strict`** (read it with `VFS.Default.strict?/1`). One that ignores it is silently lenient; the conformance suite is what catches it, not anything at run time (pinned as a known limitation in `contracts_test.exs`).
+- The mount-table defimpl passes `opts` through untouched to every mount, nested tables included. An error at a path another mount covers is dropped, like the entries there.
+- **Without `strict: true` a walk is what it was before the option existed**: same elements, same order, same backend calls, same laziness, same telemetry. Pinned by a property against an independent reference walk in `contracts_test.exs`. A change to how the mount table walks is a separate design decision, not part of strictness.
+- A table with no mounts is an empty walk from its root, strict or not, wherever it is mounted, although `stat/2` of that root is `:enoent`. Any other root no mount is at, above or below is `:enoent` in a strict walk.
+- A `stat`/`readdir` reason that is not a `%VFS.Error{}` becomes `:eio` at that path in a strict walk; the message has no path and never prints the reason.
+- **Strict is complete with respect to what each backend's own walk reports, not "every regular file".** Under a directory with a mount below it, files of the covering backend that `VFS.readdir/2` lists can be missing with no error when that backend's `stat/2` of the directory is `:enoent`/`:enotdir` or says "regular file", or the listing above omits it; with another `stat/2` error kind there the strict walk reports it although `VFS.stat/2` succeeds. Each is a `@tag :known_limitation` test, as is a native `walk/3` that ignores `:strict`. Do not document more than this.
+
 ## Path contract
 
 All paths reaching a backend impl are:
@@ -102,7 +114,7 @@ Things that are explicitly **not** protocol ops:
 - `chmod` — no real consumer yet. Memory tracks modes internally if needed; lift to a separate `VFS.Permissioned` protocol if a future backend cares.
 - An `append: true` option on `write_file/4`, or an `:append` capability — rejected (PR #9). A backend ignores options it does not know, so an append sent as an option to a backend that did not implement it replaces the file. That is why `append_file/3` is a callback and takes no options.
 - `hash` — deferred to an optional secondary protocol if patterns recur.
-- `contents`, `diff` — **not protocol ops, but shipped as `VFS` helpers** (`VFS.contents/2`, `VFS.diff/3`): compositions of `walk/3` + `stat` sizes + `stream_read/3`, bounded by `:max_entries` / `:max_files` / `:max_bytes`. Only `:max_entries` bounds the traversal itself (it counts directories too); `:max_files` and `:max_bytes` count what is read. Both cover only what `walk/3` can list — a directory whose `readdir` fails is silently absent (pinned as a known limitation in `contracts_test.exs`). A backend-native diff (git tree diff, checksum pushdown) is still deferred to an optional secondary protocol if a real backend needs it.
+- `contents`, `diff` — **not protocol ops, but shipped as `VFS` helpers** (`VFS.contents/2`, `VFS.diff/3`): compositions of `walk/3` + `stat` sizes + `stream_read/3`, bounded by `:max_entries` / `:max_files` / `:max_bytes`. Only `:max_entries` bounds the traversal itself (it counts directories too); `:max_files` and `:max_bytes` count what is read. Both walk with `strict: true` by default, so a directory whose `readdir` fails (or an entry whose `stat` fails) fails the call with that error; `strict: false` gives the lenient walk, where such a directory is silently absent. A backend-native diff (git tree diff, checksum pushdown) is still deferred to an optional secondary protocol if a real backend needs it.
 - `%VFS.Match{}` or any op-specific result struct — plain tuples in consumer code; named types are a consumer-side concern.
 
 Backend-specific perf optimizations (e.g. an exgit pack-internal scanner) live in the backend module, **not** the core protocol. The protocol provides correctness and portability; the backend module provides peak perf when a caller can commit to a specific backend. This is the "escape hatch" pattern; it is not a leak.
@@ -128,7 +140,7 @@ VFS is a hot-path dep in agent loops. Observability is non-optional. Every publi
 | `[:vfs, :rename, _]` | `%{from, to, impl}` | `%{duration}` |
 | `[:vfs, :mkdir, _]` | `%{path, impl, opts}` | `%{duration}` |
 | `[:vfs, :rm, _]` | `%{path, impl, opts}` | `%{duration}` |
-| `[:vfs, :walk, _]` | `%{root, impl, opts}` | `%{duration, entries}` (terminal — emitted on enumeration end) |
+| `[:vfs, :walk, _]` | `%{root, impl, opts}` | `%{duration, entries}` (terminal — emitted on enumeration end; `entries` does not count a strict walk's error elements) |
 | `[:vfs, :materialize, _]` | `%{impl}` | `%{duration}` |
 | `[:vfs, :contents, _]` | `%{impl, opts}` | `%{duration, files, bytes}` (counts are 0 on error) |
 | `[:vfs, :diff, _]` | `%{impl, before_impl, opts}` (`impl` is the `later` side) | `%{duration, added, changed, removed, bytes}` (`bytes` = bytes read; counts are 0 on error) |
