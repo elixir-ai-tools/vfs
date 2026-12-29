@@ -23,11 +23,39 @@ defmodule VFS.Memory do
   `stat/2` and `readdir/2` cost the same however many files the backend
   holds.
 
-  Build values with `new/1` and change them through the protocol. A struct
-  written by hand without `:children` (`%VFS.Memory{tree: ...}`) is indexed
-  by the first operation on it, which returns the indexed struct like any
-  other threaded state. Editing `tree` or `dirs` of a struct that already
-  has an index is not supported: the index would no longer match.
+  Build values with `new/1` and change them through the protocol. Editing
+  `tree` or `dirs` of a struct that already has an index is not supported:
+  the index would no longer match.
+
+  The index has one entry per directory, so a single path of depth D adds
+  up to D entries. Their keys are sub-binaries of the path itself, so the
+  bytes are shared, not copied once per ancestor. Each key is still a
+  directory's full path, and a map lookup hashes the whole key, so writing
+  or removing one path of depth D and length L hashes O(D × L) bytes: about
+  15 ms for an 8 KB path 4,000 levels deep, and 16 times that for a path
+  four times as deep. Nothing here limits path length; a consumer that
+  accepts paths from untrusted input should.
+
+  ### Structs without an index
+
+  A struct written by hand (`%VFS.Memory{tree: ...}`, where `children` is
+  `nil`) has no index yet. Neither does a value created by 0.1.0 — one
+  persisted with `:erlang.term_to_binary/1`, or held across a hot code
+  upgrade — which has no `:children` key at all. Both are safe to use:
+  the first operation builds the index from `tree` and `dirs`, which costs
+  work proportional to everything the struct holds, and returns the indexed
+  struct like any other threaded state (reads included). `walk/3` builds it
+  once for the whole walk.
+
+  **Keep the returned struct.** A caller who discards it and keeps calling
+  with the unindexed one pays the full rebuild on every call: 200 reads on
+  a hand-built struct of 50,000 files take seconds, not microseconds. Use
+  `new/1`, or thread the state back as every `VFS.Mountable` op expects.
+
+  Only `tree`, `dirs` and `mtimes` as `new/1` and the protocol would have
+  produced them are supported. Behaviour is undefined for a hand-built
+  struct in a state `new/1` rejects (a relative or empty key in `tree`, a
+  path that is both a file and an ancestor of another).
 
   ## Construction
 
@@ -54,7 +82,8 @@ defmodule VFS.Memory do
 
   # `children: nil` means "not indexed yet": that is what a hand-built
   # struct gets, and the impl's `indexed/1` builds the index from `tree` and
-  # `dirs`.
+  # `dirs`. A value created by 0.1.0 has no `:children` key at all, so
+  # nothing may assume the key is present before `indexed/1` has run.
   defstruct tree: %{}, dirs: MapSet.new(), mtimes: %{}, children: nil
 
   @doc """
@@ -124,8 +153,7 @@ defmodule VFS.Memory do
   def __link__(children, "/"), do: children
 
   def __link__(children, path) do
-    parent = VFS.Path.dirname(path)
-    name = VFS.Path.basename(path)
+    {parent, name} = __split__(path)
 
     case children do
       %{^parent => names} ->
@@ -133,6 +161,25 @@ defmodule VFS.Memory do
 
       _ ->
         children |> Map.put(parent, %{name => []}) |> __link__(parent)
+    end
+  end
+
+  # `{VFS.Path.dirname(path), VFS.Path.basename(path)}` for a normalized
+  # path, without splitting and re-joining it. Climbing a path's ancestors
+  # with `dirname/1` costs O(depth) per step, so O(depth^2) for one path,
+  # and allocates a fresh binary per ancestor. This scans back to the last
+  # "/" (never part of a multi-byte UTF-8 sequence) and returns
+  # sub-binaries that share the path's bytes.
+  @doc false
+  @spec __split__(VFS.Path.t()) :: {VFS.Path.t(), String.t()}
+  def __split__(path), do: split_at(path, byte_size(path) - 1)
+
+  defp split_at(path, 0), do: {"/", binary_part(path, 1, byte_size(path) - 1)}
+
+  defp split_at(path, at) do
+    case :binary.at(path, at) do
+      ?/ -> {binary_part(path, 0, at), binary_part(path, at + 1, byte_size(path) - at - 1)}
+      _ -> split_at(path, at - 1)
     end
   end
 
@@ -167,7 +214,7 @@ defmodule VFS.Memory do
     # Climbing each path's ancestors is O(paths * depth); comparing every
     # pair of paths was quadratic in the seed size.
     Enum.each(normalized, fn {child, _} ->
-      if parent = file_above(normalized, VFS.Path.dirname(child)) do
+      if parent = file_above(normalized, parent(child)) do
         raise ArgumentError,
               "VFS.Memory seed has conflicting paths: #{inspect(parent)} is a file but " <>
                 "#{inspect(child)} places a child under it. A path cannot be both a file " <>
@@ -181,8 +228,10 @@ defmodule VFS.Memory do
   defp file_above(_files, "/"), do: nil
 
   defp file_above(files, path) do
-    if Map.has_key?(files, path), do: path, else: file_above(files, VFS.Path.dirname(path))
+    if Map.has_key?(files, path), do: path, else: file_above(files, parent(path))
   end
+
+  defp parent(path), do: path |> __split__() |> elem(0)
 end
 
 defimpl VFS.Mountable, for: VFS.Memory do
@@ -305,7 +354,7 @@ defimpl VFS.Mountable, for: VFS.Memory do
       parents? ->
         {:ok, mkdir_p(mem, p)}
 
-      not directory?(mem, VFS.Path.dirname(p)) ->
+      not directory?(mem, parent(p)) ->
         {:error, Error.new(:enoent, path: p)}
 
       true ->
@@ -343,6 +392,11 @@ defimpl VFS.Mountable, for: VFS.Memory do
     end
   end
 
+  # `VFS.Default.walk/3` does not thread the impl between steps (see the
+  # cache-eviction caveat in `VFS.Mountable`), so an unindexed struct would
+  # rebuild its index at every `stat` and `readdir`. Index once up front.
+  def walk(%Memory{} = mem, root, opts), do: VFS.Default.walk(indexed(mem), root, opts)
+
   def capabilities(_), do: MapSet.new([:read, :write, :mkdir])
 
   # ── helpers ──
@@ -355,22 +409,25 @@ defimpl VFS.Mountable, for: VFS.Memory do
     is_map_key(children, path) or MapSet.member?(dirs, path)
   end
 
-  # A struct written by hand has no index yet (`children: nil`); build it
-  # once here and thread it back like any other state.
-  defp indexed(%Memory{children: nil} = mem) do
-    from_files = Enum.reduce(mem.tree, %{}, fn {path, _}, acc -> Memory.__link__(acc, path) end)
-    %{mem | children: Enum.reduce(mem.dirs, from_files, &Memory.__link__(&2, &1))}
-  end
+  # "Has an index" is the specific clause and the rebuild is the fallback:
+  # a struct written by hand has `children: nil`, and one created by 0.1.0
+  # has no `:children` key at all. Either way, build the index once here
+  # and thread it back like any other state.
+  defp indexed(%Memory{children: children} = mem) when is_map(children), do: mem
 
-  defp indexed(%Memory{} = mem), do: mem
+  defp indexed(%Memory{tree: tree, dirs: dirs} = mem) do
+    from_files = Enum.reduce(tree, %{}, fn {path, _}, acc -> Memory.__link__(acc, path) end)
+    # `Map.put/3`, not `%{mem | ...}`: the key may be absent.
+    Map.put(mem, :children, Enum.reduce(dirs, from_files, &Memory.__link__(&2, &1)))
+  end
 
   # Takes `path` out of the index, with every implicit ancestor it leaves
   # empty. Relies on the invariant documented in `VFS.Memory`.
   defp unlink(children, _dirs, "/"), do: children
 
   defp unlink(children, dirs, path) do
-    parent = VFS.Path.dirname(path)
-    names = children |> Map.get(parent, %{}) |> Map.delete(VFS.Path.basename(path))
+    {parent, name} = Memory.__split__(path)
+    names = children |> Map.get(parent, %{}) |> Map.delete(name)
 
     cond do
       map_size(names) > 0 -> Map.put(children, parent, names)
@@ -387,9 +444,11 @@ defimpl VFS.Mountable, for: VFS.Memory do
   defp ancestors("/"), do: []
 
   defp ancestors(path) do
-    parent = VFS.Path.dirname(path)
+    parent = parent(path)
     [parent | ancestors(parent)]
   end
+
+  defp parent(path), do: path |> Memory.__split__() |> elem(0)
 
   defp put_dir(mem, path) do
     now = DateTime.utc_now()
@@ -405,8 +464,7 @@ defimpl VFS.Mountable, for: VFS.Memory do
   defp mkdir_p(mem, "/"), do: mem
 
   defp mkdir_p(mem, path) do
-    parent = VFS.Path.dirname(path)
-    mem = mkdir_p(mem, parent)
+    mem = mkdir_p(mem, parent(path))
 
     # `directory?/2` already covers MapSet membership; the redundant
     # check was kept earlier for "obvious correctness" — removing it

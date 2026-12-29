@@ -24,6 +24,19 @@ working unchanged.
     written by hand without it is indexed by the first operation. Locked in
     by properties in `test/vfs/contracts_test.exs` that compare the index
     with a full scan after every step of a random history.
+  - **Upgrade safety for `VFS.Memory` values created by 0.1.0.** A struct
+    persisted with `:erlang.term_to_binary/1`, or held across a hot code
+    upgrade, has no `:children` key. Every operation accepts it, builds the
+    index on first use, and returns a struct that has the key.
+  - **`VFS.Memory` struct equality changed.** `VFS.Memory.new() ==
+    %VFS.Memory{}` is now `false` (`new/1` returns an indexed struct, the
+    bare literal is not indexed), and a read on a hand-built struct returns
+    a struct that is not equal to its input. Code that compares against the
+    bare struct literal should compare against `VFS.Memory.new()`.
+  - **Keep the struct an operation returns.** On a hand-built
+    `%VFS.Memory{}` the first operation builds the index; a caller that
+    discards the returned struct pays that rebuild on every call. Use
+    `VFS.Memory.new/1`, or thread the state back.
 
 ## [0.1.0] - 2026-06-12
 
