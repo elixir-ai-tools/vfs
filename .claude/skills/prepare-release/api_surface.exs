@@ -25,10 +25,20 @@
 #   protocol       Proto callback name/arity: what every backend must implement
 #   impl           Proto for Target: the implementations the package ships
 #   struct         Mod defstruct [{field, default}, ...] (%VFS.Stat{}, %VFS.Error{}, ...)
+#   skeleton       a default that `use VFS.Skeleton` defines for a backend
 #   telemetry-doc  an event the `VFS` moduledoc documents
 #   telemetry      an event observed while running a fixed scenario over
 #                  VFS.Memory, with its measurement and metadata keys; an
 #                  error outcome is a separate line (metadata gains :error)
+#   telemetry-unobserved
+#                  a :start or :stop event the moduledoc documents for a
+#                  `VFS` helper that the scenario did not emit. Never expected:
+#                  the scenario lacks a step for that helper (add one below),
+#                  or the event stopped firing
+#   scenario-raised
+#                  a scenario step raised. The telemetry lines are then
+#                  incomplete, and the script exits with status 1 after
+#                  printing everything it has
 #
 # Run it once per tree (the tagged worktree and the candidate) after
 # `mix compile`, then `diff -u old.txt new.txt`. A removed or changed line
@@ -41,6 +51,10 @@
 # an older tag. An event that only a lazy backend emits (`[:vfs, :cache, _]`)
 # or that needs a raise (`:exception`) is never observed here: it shows up
 # as a `telemetry-doc` line only.
+#
+# Not captured at all, read these by hand: option names and their defaults
+# (`:parents`, `:recursive`, `:chunk_size`, ...), the bodies of the
+# VFS.Skeleton defaults (only their names are printed), and message text.
 
 defmodule ApiSurface do
   @moduledoc false
@@ -49,13 +63,26 @@ defmodule ApiSurface do
     _ = Application.load(:vfs)
     {:ok, modules} = :application.get_key(:vfs, :modules)
     public = modules |> Enum.sort() |> Enum.filter(&public_module?/1)
+    {observed, raised} = observe()
 
     lines =
       Enum.flat_map(public, &facts/1) ++
         Enum.flat_map(modules, &impl_facts/1) ++
-        documented_events() ++ observed_events()
+        skeleton_facts() ++
+        documented_lines() ++ observed_lines(observed) ++ unobserved_lines(observed)
 
     lines |> Enum.uniq() |> Enum.sort() |> Enum.each(&IO.puts/1)
+
+    # A step that raised means the telemetry lines above are incomplete. Say
+    # which step, in the output and on stderr, and fail the run.
+    if raised != [] do
+      Enum.each(raised, fn line ->
+        IO.puts(line)
+        IO.puts(:stderr, line)
+      end)
+
+      System.halt(1)
+    end
   end
 
   defp public_module?(module) do
@@ -190,21 +217,46 @@ defmodule ApiSurface do
     end
   end
 
+  # ── what `use VFS.Skeleton` gives a backend ───────────────────────────────
+
+  # The defaults are injected by a macro, so no doc or spec lists them. Use
+  # the macro in a throwaway module and read back what it defined.
+  defp skeleton_facts do
+    if Code.ensure_loaded?(VFS.Skeleton) and macro_exported?(VFS.Skeleton, :__using__, 1) do
+      name = Module.concat(__MODULE__, SkeletonUser)
+      body = quote(do: use(VFS.Skeleton))
+      {:module, ^name, _bin, _} = Module.create(name, body, Macro.Env.location(__ENV__))
+
+      for {fun, arity} <- Enum.sort(name.__info__(:functions)) do
+        "skeleton       VFS.Skeleton default #{fun}/#{arity}"
+      end
+    else
+      []
+    end
+  end
+
   # ── telemetry: what the docs promise ──────────────────────────────────────
 
+  # `[op, suffix]` atom pairs for every `[:vfs, :op, :a | :b]` the `VFS`
+  # moduledoc mentions.
   defp documented_events do
-    for [prefix, op, suffixes] <- event_mentions(),
+    for [op, suffixes] <- event_mentions(),
         suffix <- String.split(suffixes, "|"),
         suffix = String.trim(suffix),
-        suffix =~ ~r/^:\w+$/ do
-      "telemetry-doc  [:#{prefix}, :#{op}, #{suffix}]"
+        suffix =~ ~r/^:\w+$/,
+        uniq: true do
+      [:vfs, String.to_atom(op), suffix |> String.trim_leading(":") |> String.to_atom()]
     end
+  end
+
+  defp documented_lines do
+    for event <- documented_events(), do: "telemetry-doc  #{inspect(event)}"
   end
 
   defp event_mentions do
     case Code.fetch_docs(VFS) do
       {:docs_v1, _, _, _, %{"en" => moduledoc}, _, _} ->
-        Regex.scan(~r/\[:(vfs), :(\w+), ([^\]]+)\]/, moduledoc, capture: :all_but_first)
+        Regex.scan(~r/\[:vfs, :(\w+), ([^\]]+)\]/, moduledoc, capture: :all_but_first)
 
       _ ->
         []
@@ -213,16 +265,37 @@ defmodule ApiSurface do
 
   # ── telemetry: what a fixed scenario emits ────────────────────────────────
 
-  defp observed_events do
+  defp observe do
     {:ok, _} = Application.ensure_all_started(:telemetry)
     table = :ets.new(:api_surface_events, [:public, :duplicate_bag])
     :ok = :telemetry.attach_many("api-surface", candidate_events(), &__MODULE__.record/4, table)
-    scenario()
+    raised = scenario()
     :telemetry.detach("api-surface")
+    {:ets.tab2list(table), raised}
+  end
 
-    for {event, measurements, metadata} <- :ets.tab2list(table) do
+  defp observed_lines(observed) do
+    for {event, measurements, metadata} <- observed do
       "telemetry      #{inspect(event)} measurements: #{inspect(measurements)} " <>
         "metadata: #{inspect(metadata)}"
+    end
+  end
+
+  # The self-check. Every `:start` and `:stop` event the moduledoc documents
+  # for a `VFS` helper must have been emitted by the scenario. One that was
+  # not gets a line of its own, so a helper added without a scenario step
+  # (or an event that stopped firing) is never silence. `[:vfs, :cache, _]`
+  # comes from lazy backends, not helpers, and `:exception` needs a raise:
+  # neither is expected here.
+  defp unobserved_lines(observed) do
+    seen = MapSet.new(observed, fn {event, _measurements, _metadata} -> event end)
+
+    for [:vfs, op, suffix] = event <- documented_events(),
+        op != :cache,
+        suffix in [:start, :stop],
+        not MapSet.member?(seen, event) do
+      "telemetry-unobserved #{inspect(event)} is documented but the scenario did not emit it: " <>
+        "add a step for it to api_surface.exs, or the event no longer fires"
     end
   end
 
@@ -234,14 +307,6 @@ defmodule ApiSurface do
   # Every documented event, plus one per public `VFS` function name, so an
   # event that was added without being documented is still seen.
   defp candidate_events do
-    documented =
-      for [_prefix, op, suffixes] <- event_mentions(),
-          suffix <- String.split(suffixes, "|"),
-          suffix = String.trim(suffix),
-          suffix =~ ~r/^:\w+$/ do
-        [:vfs, String.to_atom(op), suffix |> String.trim_leading(":") |> String.to_atom()]
-      end
-
     by_function =
       for {name, _arity} <- VFS.__info__(:functions),
           not String.starts_with?(Atom.to_string(name), "__"),
@@ -249,12 +314,16 @@ defmodule ApiSurface do
         [:vfs, name, suffix]
       end
 
-    Enum.uniq(documented ++ by_function)
+    Enum.uniq(documented_events() ++ by_function)
   end
 
   # Each step is `{function, arguments after the filesystem}`; a step whose
-  # function this tree does not export is skipped. Every instrumented op
-  # appears once succeeding and, where it can fail, once failing.
+  # function this tree does not export is skipped, so the script runs under
+  # an older tag. Every instrumented helper appears once succeeding and,
+  # where it can fail, once failing. A new instrumented helper needs a step
+  # here; until it has one, `unobserved_lines/1` says so.
+  #
+  # Returns one line per step that raised. The other steps still run.
   defp scenario do
     seed = %{"/a.txt" => "hello\n", "/dir/b.txt" => "b\n"}
     fs = VFS.mount(VFS.new(), "/", VFS.Memory.new(seed))
@@ -267,6 +336,8 @@ defmodule ApiSurface do
       {:stream_read, ["/missing", []]},
       {:write_file, ["/new.txt", "x", []]},
       {:write_file, ["/dir", "x", []]},
+      {:append_file, ["/a.txt", "more\n"]},
+      {:append_file, ["/dir", "x"]},
       {:rename, ["/a.txt", "/renamed.txt"]},
       {:rename, ["/missing", "/elsewhere"]},
       {:mkdir, ["/made", []]},
@@ -279,9 +350,29 @@ defmodule ApiSurface do
       {:diff, [other, []]}
     ]
 
-    Enum.each(steps, fn {fun, args} ->
-      if function_exported?(VFS, fun, length(args) + 1), do: drain(apply(VFS, fun, [fs | args]))
+    steps
+    |> Enum.with_index(1)
+    |> Enum.flat_map(fn {{fun, args}, number} ->
+      arity = length(args) + 1
+
+      if function_exported?(VFS, fun, arity) do
+        step(fn -> drain(apply(VFS, fun, [fs | args])) end, "step #{number}, VFS.#{fun}/#{arity}")
+      else
+        []
+      end
     end)
+  end
+
+  defp step(fun, label) do
+    fun.()
+    []
+  rescue
+    exception ->
+      message = exception |> Exception.message() |> squash() |> String.slice(0, 300)
+      ["scenario-raised #{label}: #{inspect(exception.__struct__)}: #{message}"]
+  catch
+    kind, reason ->
+      ["scenario-raised #{label}: #{kind} #{inspect(reason, limit: 5)}"]
   end
 
   # `stream_read/3` and `walk/3` are lazy: nothing is emitted until the

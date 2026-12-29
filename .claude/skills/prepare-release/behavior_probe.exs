@@ -34,6 +34,10 @@
 # raises UndefinedFunctionError under the tag, which is the difference you
 # want to see.
 #
+# Nothing is truncated: a line is the whole value, however long, because two
+# values that differ only past a cut-off would print as the same line. Keep
+# probes small so the lines stay readable.
+#
 # The output format is deliberately dull so that `diff` is the only tool needed.
 
 defmodule Probe do
@@ -133,8 +137,8 @@ defmodule BehaviorProbe do
 
     "ok " <>
       inspect(value,
-        limit: 200,
-        printable_limit: 400,
+        limit: :infinity,
+        printable_limit: :infinity,
         width: :infinity,
         custom_options: [sort_maps: true]
       )
@@ -144,7 +148,6 @@ defmodule BehaviorProbe do
         exception
         |> Exception.message()
         |> String.replace(~r/\s*\n\s*/, " | ")
-        |> String.slice(0, 400)
 
       "raise #{inspect(exception.__struct__)}: #{message}"
   catch

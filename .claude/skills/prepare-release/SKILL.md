@@ -20,8 +20,8 @@ description: |
 # prepare-release
 
 Everything on `main` since the last release tag is about to reach every user of
-the package, and a Hex release cannot be taken back (it can be retired or
-reverted for a short window, and the version number is gone either way). `vfs`
+the package, and a Hex release cannot be taken back (it can be reverted or
+replaced only within one hour of publishing, and retired after that). `vfs`
 sits under other libraries: a mistake here is a mistake in each of them. This
 skill is the last careful read before that happens. Its job is to find out
 whether the release is safe and honest, and to say so plainly.
@@ -138,10 +138,12 @@ Goal: know exactly what is in the release and whether it can be released at all.
    and OTP pair it pins must be a pair CI runs `mix check` on (`mix check`
    compiles with `--warnings-as-errors`; a publish job on a toolchain CI never
    compiled with warnings as errors is how a release fails after its tag
-   exists), and must satisfy `elixir: "~> ..."`. Check the repository has the
-   `HEX_API_KEY` secret (`gh secret list`, if your access allows it; it shows
-   the name, never the value). Report a pin that has drifted or a missing secret. Do not edit the
-   workflow and never create or change a secret.
+   exists), and must satisfy `elixir: "~> ..."`. The same leg of `ci.yml` must
+   still build the docs. The actions in it are pinned by commit sha; leave the
+   pins alone. Check the `HEX_API_KEY` secret exists in the `hex` environment
+   (`gh secret list --env hex`, if your access allows it; it shows the name,
+   never the value). Report a pin that has drifted or a missing secret. Do not
+   edit the workflow and never create or change a secret or an environment.
 5. **Check nothing blocks a Hex publish.** Hex refuses a package with a git or
    path dependency in its runtime deps. `mix.exs` has one git dependency,
    `:exgit`, limited to `only: :test`, which is allowed. If a diff moved a git
@@ -378,6 +380,9 @@ what happens now, and what to do. Show before and after code when it is shorter
 than the prose. For a protocol change, the "what to do" is the code a backend
 author adds.
 
+`VFS.example/2`, `example/2` and the text in angle brackets are placeholders,
+not real API:
+
 ```markdown
 ### Changed
 
@@ -387,9 +392,9 @@ author adds.
   Add `def example(impl, _path), do: {:error, VFS.Error.new(:enotsup)}` to keep
   the old behavior, or implement it. `use VFS.Skeleton` does not provide it.
   ([#N](https://github.com/OWNER/vfs/pull/N))
-- **Breaking:** `VFS.rm/3` of a directory that is a mountpoint returns
-  `:exdev`. It used to return `:eisdir`. Match on `:exdev`, or `umount/2`
-  first. ([#N](https://github.com/OWNER/vfs/pull/N))
+- **Breaking:** `VFS.example/2` returns `<new result>` for `<input>`. It used
+  to return `<old result>`. `<What the caller changes.>`
+  ([#N](https://github.com/OWNER/vfs/pull/N))
 ```
 
 **Examples** show why someone would want the thing: the situation, the use and
@@ -463,7 +468,9 @@ are regressions by checking each against the changelog and the PRs.
 ### 3a. The test run: read CI, then run what CI skips
 
 `.github/workflows/ci.yml` (re-read it; this was true when written) runs one
-job, `mix check`, on pushes to `main` and on PRs, on four legs:
+job on pushes to `main` and on PRs, on four legs. Every leg runs `mix check`;
+the 1.18.4 / 27.2 leg without consolidation, which is the toolchain
+`release.yml` uses, also runs `mix docs --warnings-as-errors`:
 
 | Elixir / OTP | consolidation | why |
 |---|---|---|
@@ -477,7 +484,7 @@ job, `mix check`, on pushes to `main` and on PRs, on four legs:
 with the 100% line-coverage gate).
 
 It does **not** run the `:integration` and `:integration_network` tags,
-`mix docs`, `mix hex.build`, `mix vfs.audit`, `mix vfs.mutate`, the scripts in
+`mix hex.build`, `mix vfs.audit`, `mix vfs.mutate`, the scripts in
 `examples/`, or any benchmark.
 
 Read CI's result on the candidate sha first. Where CI already covers a check,
@@ -530,6 +537,7 @@ Compare, do not just read pass or fail:
 `api_surface.exs` (next to this file) prints one sorted line per fact about the
 public contract: modules, functions, specs, types and their definitions, structs
 with defaults, the `VFS.Mountable` callbacks, the implementations shipped, the
+names of the defaults `use VFS.Skeleton` defines, the
 telemetry events the docs promise, and the events a fixed scenario really emits
 with their measurement and metadata keys. Run it in both trees and diff:
 
@@ -569,10 +577,27 @@ Read the diff like this:
   close look at its docs, its spec, its doctest and its property in
   `test/vfs/contracts_test.exs` (`CLAUDE.md`, testing rule 1).
 
-It does not see everything. By hand:
+- **Removed `skeleton` line**: `use VFS.Skeleton` no longer defines that
+  default, so every backend that relied on it must now write the function.
+  Breaking for backend authors. An added one is how a new callback is
+  softened for backends that use the skeleton; it does not help the others.
+- **`telemetry-unobserved` line**: never expected, in either tree. A documented
+  helper event was not emitted: the scenario in `api_surface.exs` has no step
+  for a new helper (add one, in the same change), or the event stopped firing
+  (a finding).
+- **`scenario-raised` line, and exit status 1**: a scenario step raised, so the
+  telemetry lines are incomplete. Read the line, fix the cause, and run again
+  before trusting the diff. Under the tag a step can raise because an argument
+  the candidate accepts was not accepted then; say so if that is the case.
 
-- `git diff "$TAG..$CAND" -- lib/vfs/skeleton.ex`: the defaults backends get.
-- Option names and defaults: every hunk in `git diff "$TAG..$CAND" -- lib`
+**What `api_surface.exs` does not capture.** Read these by hand:
+
+- **What the `VFS.Skeleton` defaults do.** The script prints their names only.
+  `git diff "$TAG..$CAND" -- lib/vfs/skeleton.ex lib/vfs/default.ex` shows a
+  default whose behavior changed, which every backend using it inherits.
+- **Option names and defaults.** No spec lists them (`opts` is `keyword()`),
+  so a renamed, removed or re-defaulted option is invisible to the script.
+  Read every hunk in `git diff "$TAG..$CAND" -- lib`
   that touches `opts`, `Keyword.get`, `Keyword.fetch`, or a docstring that
   describes an option (`:parents`, `:recursive`, `:chunk_size`, `:byte_range`,
   `:line_range`, limits of `contents/2` and `diff/3`).
@@ -785,8 +810,14 @@ Re-read the critical rules. State back the version, the candidate sha, the
 steps you are about to take, and what you will not do.
 
 A problem found from here on is fixed **before** the draft is published. Once
-the release is published the tag is pushed and the version number is spent: a
-failed publish can be re-run, a wrong package cannot be replaced.
+the release is published the tag is pushed, and once the package is on Hex the
+version number is spent. `mix help hex.publish` gives the limits: "A new version
+of an existing package can be reverted or updated within one hour", and
+overwriting needs `--replace` ("public packages can only be overwritten within
+one hour after they were initially published"). The workflow does not pass
+`--replace`, so a run that already uploaded the package cannot be re-run, and
+after the hour a wrong package cannot be replaced at all. See 6f for each
+failure case.
 
 ### 6a. The changelog PR
 
@@ -811,7 +842,24 @@ Find every place by search, not from memory:
 git grep -n "@version" mix.exs
 git grep -nE '(~>|==) ?[0-9]+\.[0-9]+(\.[0-9]+)?' -- README.md SPEC.md lib mix.exs
 git grep -nF "$OLD_VERSION" -- ':!CHANGELOG.md' ':!*.lock'
+# Every "since X.Y.Z", "added in X.Y.Z", "@since" and "@doc since:" string:
+git grep -nEi '(since|added in|as of|new in|until|removed in|deprecated in)[: ]+"?v?[0-9]+\.[0-9]+(\.[0-9]+)?|@since' \
+  -- ':!CHANGELOG.md' ':!*.lock' ':!.claude'
+# Every version literal that is neither the last tag nor the new version:
+git grep -nEo 'v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?' -- '*.md' lib mix.exs ':!CHANGELOG.md' ':!.claude' \
+  | grep -vE ":v?(${OLD_VERSION//./\\.}|${NEW_VERSION//./\\.})$"
 ```
+
+The last two searches are for version numbers written into prose and docs
+before the version was decided: "`VFS.rename/3`, since 0.1.1" in `CLAUDE.md`,
+"Since 0.1.1" in `SPEC.md`, a `@doc since:`. Each names the release a feature
+first shipped in, so each must equal the version being cut (for what ships in
+it) or an earlier, real release. One that names a version that was never
+released, or will not be the one cut, is wrong the moment the release is out.
+The last search also lists dependency and toolchain versions (`1.18.4`); skip
+those. **List every remaining hit for the owner** with file and line, say which
+you believe need changing to the new version, and change them in the release PR
+only after the owner agrees: a "since" string is a claim about history.
 
 When this was written the version lives in `mix.exs` (`@version`, from which
 `source_ref` for the docs is derived) and the install snippet in `README.md`
@@ -868,9 +916,23 @@ file in the scratch directory and show it to the user before using it.
 
 Publishing a GitHub release is what triggers `.github/workflows/release.yml`
 (event `release: published`). It checks the tag against the version in
-`mix.exs`, runs `mix check`, builds the docs, and only then runs
-`mix hex.publish --yes` with the repository's `HEX_API_KEY` secret. So the draft
-is the last thing this skill creates. After a maintainer has merged the release
+`mix.exs`, runs `mix check`, builds the docs, and only then, in a second job
+that starts from a fresh checkout of the tag, runs `mix hex.publish --yes` with
+the `HEX_API_KEY` secret of the `hex` environment. If that environment has
+required reviewers, the publish job waits for one of them to approve it. So the
+draft is the last thing this skill creates.
+
+**What the workflow refuses to publish.** State these to the user before they
+publish, and check the draft against them yourself:
+
+- The release's target commit must be an ancestor of `origin/main`. A release
+  cut from a branch fails before any gate runs.
+- The tag must be `v` + the version in `mix.exs` at that commit.
+- **Pre-releases agree in both places.** A release marked "pre-release" on
+  GitHub must have a version with a pre-release suffix in `mix.exs`
+  (`0.2.0-rc.1`), and a version with a suffix must be marked "pre-release".
+  For a release candidate, create the draft with `--prerelease`; for a final
+  version, never. After a maintainer has merged the release
 PR:
 
 ```bash
@@ -922,13 +984,34 @@ under-scoped `HEX_API_KEY` (the publish step is unauthorized; only a maintainer
 with publish rights can fix it); or a Hex version conflict. A run that failed
 before the publish step can be re-run with `gh run rerun <id>` once the cause is
 fixed, if the fix does not need a new commit; the version is not on Hex until
-`mix hex.publish` succeeds. If the fix needs a commit, the tag is on the wrong
+the package upload succeeds. If the fix needs a commit, the tag is on the wrong
 commit: tell the user, who decides between moving the release to a new patch
-version and deleting the release and tag. A bad release is retired or reverted
-by a maintainer with publish rights, using `mix hex.retire` or
-`mix hex.publish --revert` (a revert works only shortly after publishing). A
-retired release is shown in the changelog as `## [X.Y.Z] - date [YANKED]`. Do
-not run either yourself.
+version and deleting the release and tag.
+
+First find out how far the publish step got: does
+`curl -s https://hex.pm/api/packages/vfs/releases/X.Y.Z` return the version,
+and does `https://hexdocs.pm/vfs/X.Y.Z` load?
+
+- **Neither is there.** Nothing was published. Fix the cause and re-run.
+- **The package is on Hex and the docs are not.** `mix hex.publish` uploads
+  the package, then the docs; the docs upload failed. **Do not re-run the
+  workflow**: it would run `mix hex.publish --yes` again, which fails on the
+  package because the version exists and the workflow does not pass
+  `--replace`. The remedy is `mix hex.publish docs`, which `mix help
+  hex.publish` describes as "to only publish documentation" and which has no
+  time limit ("Documentation has no limitations on when it can be updated").
+  **This is the one case in which the owner runs a publish command by hand**,
+  from a clean checkout of the tag, with their own Hex credentials. You stop
+  and report: what is on Hex, what is missing, the failed step's log, and that
+  command. You do not run it.
+- **Both are there but the package is wrong.** A maintainer with publish rights
+  decides. Within one hour of publishing they can revert it with
+  `mix hex.publish --revert X.Y.Z` (the version argument is required; "If the
+  last version is reverted, the package is removed") or overwrite it with
+  `mix hex.publish --replace`. After the hour neither works, and the choices
+  are `mix hex.retire vfs X.Y.Z REASON` (the version stays resolvable and is
+  flagged) and a new patch release. A retired release is shown in the changelog
+  as `## [X.Y.Z] - date [YANKED]`. Do not run any of these yourself.
 
 ## Quick reference: what runs where
 
@@ -941,13 +1024,13 @@ Elixir 1.18.4 / OTP 27.2 when this was written.
 | `VFS_CONSOLIDATE_PROTOCOLS=true mix check` | yes (1.18.4 / 27.2) | no | read CI |
 | `mix test --include integration` | no | no | yes |
 | `mix test --include integration_network` | no | no | yes; say so if the network made it unusable |
-| `mix docs --warnings-as-errors` | no | yes | yes, and again after editing the changelog |
+| `mix docs --warnings-as-errors` | yes (1.18.4 / 27.2 only) | yes | read CI; run it again after editing the changelog |
 | `mix vfs.audit` | no | no | yes |
 | `mix vfs.mutate --file` on changed files | no | no | yes, or say which files you skipped |
 | `mix hex.build --unpack`, package contents, scratch consumer project | no | no | yes |
 | public API diff, behavior probes, old-backend check | no | no | yes, against the tag |
 | benchmarks in `bench/` | no | no | yes, serial, baseline twice |
-| tag equals `mix.exs` version | no | yes | check the draft's target by hand |
+| tag equals `mix.exs` version; target commit is on `main`; pre-release flag matches the version | no | yes, before any gate | check the draft by hand |
 
 ## Files next to this skill
 

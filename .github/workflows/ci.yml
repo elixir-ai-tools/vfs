@@ -71,3 +71,13 @@ jobs:
         env:
           VFS_CONSOLIDATE_PROTOCOLS: ${{ matrix.consolidate }}
         run: mix check
+
+      # release.yml builds the docs on this toolchain after the release tag
+      # exists. Build them here too, so a docs warning fails a pull request
+      # and not a release. ex_doc is a :dev dependency (the job-wide MIX_ENV
+      # is test); `mix deps.get` above fetched the deps of every environment.
+      - name: Build docs
+        if: matrix.elixir == '1.18.4' && matrix.otp == '27.2' && matrix.consolidate == 'false'
+        env:
+          MIX_ENV: dev
+        run: mix docs --warnings-as-errors
