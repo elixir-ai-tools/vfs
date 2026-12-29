@@ -10,6 +10,18 @@ will always be flagged here.
 
 ## [Unreleased]
 
+Additions requested by the `lua` package (issue #4). Nothing here changes an
+existing `VFS.Mountable` callback; a backend written against 0.1.0 keeps
+working unchanged.
+
+### Added
+
+  - **`VFS.rename/3`**: moves one regular file within one mount (a write,
+    then a remove). Across mounts it returns `:exdev`; onto itself it
+    leaves the file in place; a directory at either end is `:eisdir`.
+  - Telemetry events `[:vfs, :rename, :start | :stop | :exception]`
+    (`%{from, to, impl}`).
+
 ## [0.1.0] - 2026-06-12
 
 First public release.

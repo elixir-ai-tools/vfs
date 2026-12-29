@@ -435,6 +435,68 @@ defmodule VFS.ContractsTest do
   end
 
   # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: rename/3 moves one file within one mount
+  # ─────────────────────────────────────────────────────────────────────
+  describe "rename/3 — moves within a mount, :exdev across mounts" do
+    property "any sequence of renames matches a plain map of binaries" do
+      paths = ["/a", "/b", "/d/c", "/d/e"]
+
+      check all seed <- map_of(member_of(paths), binary(max_length: 6), max_length: 3),
+                moves <- list_of(tuple({member_of(paths), member_of(paths)}), max_length: 12),
+                max_runs: 100 do
+        {fs, model} =
+          Enum.reduce(moves, {VFS.Memory.new(seed), seed}, fn {from, to}, {fs, model} ->
+            case {VFS.rename(fs, from, to), Map.fetch(model, from)} do
+              {{:ok, fs}, {:ok, bytes}} -> {fs, model |> Map.delete(from) |> Map.put(to, bytes)}
+              {{:error, %VFS.Error{kind: :enoent}}, :error} -> {fs, model}
+            end
+          end)
+
+        walked = fs |> VFS.walk("/") |> Enum.map(&elem(&1, 0)) |> Enum.sort()
+        assert walked == model |> Map.keys() |> Enum.sort()
+
+        for {path, expected} <- model do
+          assert {:ok, ^expected, _} = VFS.read_file(fs, path)
+        end
+      end
+    end
+
+    test "across mounts returns :exdev and changes nothing" do
+      {:ok, fs} = VFS.write_file(mixed_mounts(), "/a", "body")
+      {:ok, fs} = VFS.write_file(fs, "/svc/b", "other")
+
+      assert {:error, %VFS.Error{kind: :exdev, path: "/svc/b"}} = VFS.rename(fs, "/a", "/svc/b")
+      assert {:error, %VFS.Error{kind: :exdev}} = VFS.rename(fs, "/svc/b", "/new")
+      assert {:ok, "body", _} = VFS.read_file(fs, "/a")
+      assert {:ok, "other", _} = VFS.read_file(fs, "/svc/b")
+    end
+
+    test "to a path no mount owns returns :exdev" do
+      fs = VFS.new() |> VFS.mount("/repo", VFS.Memory.new(%{"/a" => "x"}))
+      assert {:error, %VFS.Error{kind: :exdev}} = VFS.rename(fs, "/repo/a", "/elsewhere/a")
+    end
+
+    test "within one mount of a mount table, nested tables included" do
+      inner =
+        VFS.new()
+        |> VFS.mount("/svc", VFS.Test.AppService.new(%{"/a" => "s"}))
+        |> VFS.mount("/", VFS.Memory.new())
+
+      fs = VFS.new() |> VFS.mount("/n", inner)
+
+      {:ok, fs} = VFS.rename(fs, "/n/svc/a", "/n/svc/b")
+      assert {:ok, "s", fs} = VFS.read_file(fs, "/n/svc/b")
+      assert {:error, %VFS.Error{kind: :exdev}} = VFS.rename(fs, "/n/svc/b", "/n/b")
+    end
+
+    test "on a read-only mount returns :erofs and keeps the source" do
+      fs = mixed_mounts()
+      assert {:error, %VFS.Error{kind: :erofs}} = VFS.rename(fs, "/ro/a", "/ro/b")
+      assert {:ok, "ro", _} = VFS.read_file(fs, "/ro/a")
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
   # CONTRACT: readdir listings never contain duplicate names
   # ─────────────────────────────────────────────────────────────────────
   #
@@ -835,6 +897,14 @@ defmodule VFS.ContractsTest do
           do: b
 
     paths -- bad
+  end
+
+  # Two writable backends of different kinds and a read-only one.
+  defp mixed_mounts do
+    VFS.new()
+    |> VFS.mount("/", VFS.Memory.new())
+    |> VFS.mount("/svc", VFS.Test.AppService.new())
+    |> VFS.mount("/ro", VFS.Test.GitFake.commit(%{"/a" => "ro"}))
   end
 
   defp build_mount_table(spec) do

@@ -96,7 +96,8 @@ A new protocol op is justified only when:
 Things that are explicitly **not** protocol ops:
 
 - `read_file` — derived in `VFS.read_file/2` from `stream_read/3`. Backends that have an eager fast path can return a single-chunk stream from `stream_read`.
-- `grep`, `glob`, `find`, `cp`, `mv` — out of the core. Either consumer code or a future companion package. The library is a filesystem abstraction; search and composition are layers above.
+- `grep`, `glob`, `find`, `cp` — out of the core. Either consumer code or a future companion package. The library is a filesystem abstraction; search and composition are layers above.
+- `rename` — a `VFS` helper (`VFS.rename/3`, since 0.1.1), not a protocol op: a write then a remove, within one mount, `:exdev` across mounts. There is no `:rename` capability; a native rename would need a new callback, and that bar has not been met.
 - `lstat`, `readlink`, `symlink`, `link` — no v1 backend uses these. Add when there's a real consumer.
 - `chmod` — no real consumer yet. Memory tracks modes internally if needed; lift to a separate `VFS.Permissioned` protocol if a future backend cares.
 - `append_file` — composable from `read_file + write_file` at the consumer.
@@ -120,6 +121,7 @@ VFS is a hot-path dep in agent loops. Observability is non-optional. Every publi
 | `[:vfs, :read_file, _]` | `%{path, impl}` | `%{duration, bytes}` |
 | `[:vfs, :stream_read, _]` | `%{path, impl, opts}` | `%{duration}` (open only; per-chunk not emitted) |
 | `[:vfs, :write_file, _]` | `%{path, impl, bytes}` | `%{duration}` |
+| `[:vfs, :rename, _]` | `%{from, to, impl}` | `%{duration}` |
 | `[:vfs, :mkdir, _]` | `%{path, impl, opts}` | `%{duration}` |
 | `[:vfs, :rm, _]` | `%{path, impl, opts}` | `%{duration}` |
 | `[:vfs, :walk, _]` | `%{root, impl, opts}` | `%{duration, entries}` (terminal — emitted on enumeration end) |
@@ -127,6 +129,8 @@ VFS is a hot-path dep in agent loops. Observability is non-optional. Every publi
 | `[:vfs, :cache, :hit]` / `[:vfs, :cache, :miss]` | `%{path, impl}` | `%{}` |
 
 On error the `:stop` event metadata also includes `%{error: %VFS.Error{...}}`.
+
+`rename` is a composition; it emits only its own event, not those of the read, write and remove inside it.
 
 Rules:
 

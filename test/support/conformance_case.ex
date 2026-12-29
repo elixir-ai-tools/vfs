@@ -260,6 +260,45 @@ defmodule VFS.ConformanceCase do
             assert {:error, %Error{kind: :eisdir}} = VFS.write_file(fs, "/dir", "no")
           end
         end
+
+        describe "rename/3" do
+          test "moves a file to a new path" do
+            {:ok, fs} = VFS.write_file(fresh(), "/a", "body")
+            {:ok, fs} = VFS.rename(fs, "/a", "/dir/b")
+            assert {:ok, "body", fs} = VFS.read_file(fs, "/dir/b")
+            assert {false, _fs} = VFS.exists?(fs, "/a")
+          end
+
+          test "replaces a file already at the target" do
+            {:ok, fs} = VFS.write_file(fresh(), "/a", "new")
+            {:ok, fs} = VFS.write_file(fs, "/b", "old")
+            {:ok, fs} = VFS.rename(fs, "/a", "/b")
+            assert {:ok, "new", _fs} = VFS.read_file(fs, "/b")
+          end
+
+          test "onto itself leaves the file in place" do
+            {:ok, fs} = VFS.write_file(fresh(), "/a", "body")
+            {:ok, fs} = VFS.rename(fs, "/a", "/x/../a")
+            assert {:ok, "body", _fs} = VFS.read_file(fs, "/a")
+          end
+
+          test "missing source returns :enoent error, onto itself included" do
+            assert {:error, %Error{kind: :enoent}} = VFS.rename(fresh(), "/missing", "/b")
+            assert {:error, %Error{kind: :enoent}} = VFS.rename(fresh(), "/missing", "/missing")
+          end
+
+          test "directory source returns :eisdir error" do
+            {:ok, fs} = VFS.write_file(fresh(), "/dir/x", "y")
+            assert {:error, %Error{kind: :eisdir}} = VFS.rename(fs, "/dir", "/other")
+          end
+
+          test "directory target returns :eisdir error and keeps the source" do
+            {:ok, fs} = VFS.write_file(fresh(), "/dir/x", "y")
+            {:ok, fs} = VFS.write_file(fs, "/a", "body")
+            assert {:error, %Error{kind: :eisdir}} = VFS.rename(fs, "/a", "/dir")
+            assert {:ok, "body", _fs} = VFS.read_file(fs, "/a")
+          end
+        end
       end
 
       if :mkdir in @__backend_caps__ do
