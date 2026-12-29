@@ -889,12 +889,12 @@ defmodule VFS.ContractsTest do
     end
 
     property "a path stat calls a directory is a directory to every op" do
-      check all spec <- colliding_mount_table_spec(), max_runs: 200 do
-        fs = build_mount_table(spec)
+      check all spec <- colliding_mount_table_spec(), max_runs: 300 do
+        fs = build_colliding_table(spec)
         walked = walked_files(fs)
 
         for path <- candidate_paths(spec) do
-          assert_ops_agree(fs, path, walked, spec)
+          assert_ops_agree(fs, path, walked, spec, [])
         end
       end
     end
@@ -902,8 +902,8 @@ defmodule VFS.ContractsTest do
     property "no op sequence makes a path both a regular file and an ancestor of a readable path" do
       check all spec <- colliding_mount_table_spec(),
                 ops <- list_of(namespace_op(candidate_paths(spec)), max_length: 8),
-                max_runs: 200 do
-        fs = build_mount_table(spec)
+                max_runs: 300 do
+        fs = build_colliding_table(spec)
         assert_namespace_is_a_tree(fs, spec, [])
 
         Enum.reduce(ops, {fs, []}, fn op, {fs, done} ->
@@ -917,11 +917,125 @@ defmodule VFS.ContractsTest do
           assert_namespace_is_a_tree(fs2, spec, done)
 
           for path <- candidate_paths(spec) do
-            assert_ops_agree(fs2, path, walked_files(fs2), {spec, Enum.reverse(done)})
+            assert_ops_agree(fs2, path, walked_files(fs2), spec, Enum.reverse(done))
           end
 
           {fs2, done}
         end)
+      end
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: the synthetic-directory scan sees every mount below a path
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # `VFS.__synthetic_dir__/2` stops at the first mount that is not
+  # longer than the path, which is only sound while `mount/3` sorts by
+  # BYTE length. Sorted by character count, a multi-byte mountpoint
+  # (`/日日/a`: 5 characters, 9 bytes) lands behind a shorter-in-bytes
+  # ASCII one (`/abcde`: 6 characters, 6 bytes), the scan for `/日日`
+  # (7 bytes) stops at `/abcde`, and the original bug returns.
+  describe "synthetic directories above multi-byte mountpoints" do
+    test "a mount with fewer characters but more bytes than a sibling is still found" do
+      fs =
+        VFS.new()
+        |> VFS.mount("/", VFS.Memory.new())
+        |> VFS.mount("/日日/a", VFS.Memory.new(%{"/k" => "K"}))
+        |> VFS.mount("/abcde", VFS.Memory.new())
+
+      assert {true, _} = VFS.exists?(fs, "/日日")
+      assert {:ok, %VFS.Stat{type: :directory}, _} = VFS.stat(fs, "/日日")
+      assert {:error, %VFS.Error{kind: :eisdir}} = VFS.write_file(fs, "/日日", "boom")
+      assert {:error, %VFS.Error{kind: :eisdir}} = VFS.read_file(fs, "/日日")
+      assert {:ok, "K", _} = VFS.read_file(fs, "/日日/a/k")
+    end
+
+    test "mounts/1 is ordered by byte length, longest first" do
+      fs =
+        VFS.new()
+        |> VFS.mount("/abcde", VFS.Memory.new())
+        |> VFS.mount("/", VFS.Memory.new())
+        |> VFS.mount("/日日/a", VFS.Memory.new())
+
+      assert fs |> VFS.mounts() |> Enum.map(&elem(&1, 0)) == ["/日日/a", "/abcde", "/"]
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: opts that a backend tolerates never crash the mount table
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # `opts` arrive from LLM-generated tool calls. The mount table answers
+  # for synthetic directories itself, so it reads `:recursive` and
+  # `:parents` itself — and must be exactly as tolerant as the backend
+  # it stands in for: wherever the same call on a real directory of a
+  # `VFS.Memory` mount returns a tagged result, the call on a synthetic
+  # directory returns one too. Option values are read by truthiness,
+  # as `VFS.Memory` reads them.
+  describe "adversarial opts on synthetic directories" do
+    setup do
+      fs =
+        VFS.new()
+        |> VFS.mount("/", VFS.Memory.new(%{"/real/f" => "F"}))
+        |> VFS.mount("/x/y", VFS.Memory.new(%{"/k" => "K"}))
+
+      %{fs: fs}
+    end
+
+    test "rm reads :recursive by truthiness", %{fs: fs} do
+      for truthy <- [true, 1, "true", :yes, []] do
+        assert {:error, %VFS.Error{kind: :exdev}} = VFS.rm(fs, "/x", recursive: truthy)
+      end
+
+      for falsy <- [false, nil] do
+        assert {:error, %VFS.Error{kind: :eisdir}} = VFS.rm(fs, "/x", recursive: falsy)
+      end
+    end
+
+    test "mkdir reads :parents by truthiness", %{fs: fs} do
+      for truthy <- [true, 1, "true", :yes, []] do
+        assert {:ok, ^fs} = VFS.mkdir(fs, "/x", parents: truthy)
+      end
+
+      for falsy <- [false, nil] do
+        assert {:error, %VFS.Error{kind: :eexist}} = VFS.mkdir(fs, "/x", parents: falsy)
+      end
+    end
+
+    property "any :recursive / :parents value gives the result a real directory gives",
+             %{fs: fs} do
+      check all value <- term(), max_runs: 200 do
+        assert tagged_kind(fn -> VFS.rm(fs, "/x", recursive: value) end) ==
+                 if(value, do: :exdev, else: :eisdir)
+
+        assert tagged_kind(fn -> VFS.mkdir(fs, "/x", parents: value) end) ==
+                 tagged_kind(fn -> VFS.mkdir(fs, "/real", parents: value) end)
+      end
+    end
+
+    property "any opts shape a real directory tolerates, a synthetic directory tolerates",
+             %{fs: fs} do
+      check all opts <- odd_opts(), max_runs: 300 do
+        for op <- [
+              &VFS.rm(fs, &1, opts),
+              &VFS.mkdir(fs, &1, opts),
+              &VFS.write_file(fs, &1, "boom", opts),
+              &VFS.stream_read(fs, &1, opts)
+            ] do
+          case tagged_kind(fn -> op.("/real") end) do
+            {:raised, _} ->
+              :ok
+
+            _tagged ->
+              on_synthetic = tagged_kind(fn -> op.("/x") end)
+
+              refute match?({:raised, _}, on_synthetic), """
+              opts #{inspect(opts)} are tolerated on a real directory but raised on a
+              synthetic one: #{inspect(on_synthetic)}
+              """
+          end
+        end
       end
     end
   end
@@ -1127,15 +1241,35 @@ defmodule VFS.ContractsTest do
   # paths that deeper mounts turn into synthetic directories (`/x` as a
   # file in the root backend under a mount at `/x/y`), sibling names
   # share a string prefix without being path-prefixes (`/xy` vs `/x`),
-  # and tables with and without a root mount both occur.
+  # multi-byte names put character count and byte length at odds
+  # (`/日日/a` vs `/abcde`), and tables with and without a root mount
+  # both occur.
+  #
+  # A mount's backend is a writable `VFS.Memory`, a read-only
+  # `VFS.Test.GitFake`, or a nested mount table — so a synthetic
+  # directory can sit in the outer table (above a nested one), in the
+  # inner table, or under a covering mount that refuses every write.
+  @colliding_mountpoints ["/", "/a", "/a/sub", "/x/y", "/x/y/z", "/xy/z", "/日日/a", "/abcde"]
+
   defp colliding_mount_table_spec do
-    list_of(
-      tuple({
-        member_of(["/", "/a", "/a/sub", "/x/y", "/x/y/z", "/xy/z"]),
-        colliding_seed()
-      }),
+    colliding_mounts(
+      frequency([
+        {5, colliding_seed()},
+        {2, map(colliding_seed(), &{:read_only, &1})},
+        {2, map(colliding_mounts(colliding_leaf(), 3), &{:nested, &1})}
+      ]),
+      4
+    )
+  end
+
+  defp colliding_leaf do
+    frequency([{3, colliding_seed()}, {1, map(colliding_seed(), &{:read_only, &1})}])
+  end
+
+  defp colliding_mounts(backend_gen, max_length) do
+    list_of(tuple({member_of(@colliding_mountpoints), backend_gen}),
       min_length: 1,
-      max_length: 4
+      max_length: max_length
     )
     |> map(&Enum.uniq_by(&1, fn {mp, _} -> mp end))
   end
@@ -1143,7 +1277,10 @@ defmodule VFS.ContractsTest do
   defp colliding_seed do
     list_of(
       tuple({
-        member_of(["/a", "/x", "/x/y", "/x/f", "/xy", "/sub", "/y", "/y/k", "/z/k", "/p"]),
+        member_of(
+          ["/a", "/x", "/x/y", "/x/f", "/xy", "/sub", "/y", "/y/k", "/z/k", "/p"] ++
+            ["/日日", "/日/k", "/abcde"]
+        ),
         binary(max_length: 4)
       }),
       max_length: 4
@@ -1153,19 +1290,62 @@ defmodule VFS.ContractsTest do
     |> map(&drop_conflicts/1)
   end
 
-  # Every path the table could have an opinion about: mountpoints, every
-  # seeded file in the user's namespace, all their ancestors, the root,
-  # and one name that exists nowhere.
+  defp build_colliding_table(spec) do
+    Enum.reduce(spec, VFS.new(), fn {mp, backend}, vfs ->
+      VFS.mount(vfs, mp, colliding_backend(backend))
+    end)
+  end
+
+  defp colliding_backend({:nested, spec}), do: build_colliding_table(spec)
+  defp colliding_backend({:read_only, seed}), do: VFS.Test.GitFake.commit(seed)
+  defp colliding_backend(seed) when is_map(seed), do: VFS.Memory.new(seed)
+
+  # Every path the table could have an opinion about: mountpoints (at
+  # every nesting level), every seeded file in the user's namespace, all
+  # their ancestors, the root, and one name that exists nowhere.
   defp candidate_paths(spec) do
-    seeded =
-      for {mp, seed} <- spec, sub <- ["/" | Map.keys(seed)] do
-        VFS.Path.normalize(mp <> sub)
-      end
+    seeded = backend_paths(spec)
 
     (["/", "/nope"] ++ seeded ++ Enum.flat_map(seeded, &ancestors_of/1))
     |> Enum.uniq()
     |> Enum.sort()
   end
+
+  defp backend_paths({:read_only, seed}), do: backend_paths(seed)
+  defp backend_paths({:nested, spec}), do: backend_paths(spec)
+  defp backend_paths(seed) when is_map(seed), do: ["/" | Map.keys(seed)]
+
+  defp backend_paths(spec) when is_list(spec) do
+    for {mp, backend} <- spec, sub <- backend_paths(backend), do: VFS.Path.normalize(mp <> sub)
+  end
+
+  # Model of who answers a mutation at a directory `path`, written
+  # against the spec rather than the mount table: `:table` when a mount
+  # sits below the path at the level routing reaches (a synthetic
+  # directory — the mount table itself refuses), otherwise the kind of
+  # backend longest-prefix routing lands on.
+  defp directory_owner(spec, path) do
+    below? = Enum.any?(spec, fn {mp, _} -> mp != path and under?(mp, path) end)
+
+    covering =
+      spec
+      |> Enum.filter(fn {mp, _} -> mp == path or under?(path, mp) end)
+      |> Enum.max_by(fn {mp, _} -> byte_size(mp) end, fn -> nil end)
+
+    case {below?, covering} do
+      {true, _} -> :table
+      {false, {mp, {:nested, inner}}} -> directory_owner(inner, strip_mount(path, mp))
+      {false, {_mp, {:read_only, _}}} -> :read_only
+      {false, {_mp, seed}} when is_map(seed) -> :writable
+    end
+  end
+
+  defp under?(_path, "/"), do: true
+  defp under?(path, ancestor), do: String.starts_with?(path, ancestor <> "/")
+
+  defp strip_mount(path, "/"), do: path
+  defp strip_mount(path, mp) when path == mp, do: "/"
+  defp strip_mount(path, mp), do: String.replace_prefix(path, mp, "")
 
   defp namespace_op(paths) do
     one_of([
@@ -1179,6 +1359,24 @@ defmodule VFS.ContractsTest do
   defp apply_namespace_op(fs, {:mkdir, path, opts}), do: VFS.mkdir(fs, path, opts)
   defp apply_namespace_op(fs, {:rm, path, opts}), do: VFS.rm(fs, path, opts)
 
+  # The kind of a tagged result, or `{:raised, exception module}`.
+  defp tagged_kind(fun) do
+    kind_of(fun.())
+  rescue
+    e -> {:raised, e.__struct__}
+  end
+
+  # Things that turn up where a keyword list was expected.
+  defp odd_opts do
+    one_of([
+      term(),
+      list_of(term(), max_length: 3),
+      list_of(tuple({member_of([:recursive, :parents, :other]), term()}), max_length: 3),
+      member_of([nil, %{}, %{recursive: true}, "recursive", :recursive, [[]], [:recursive]]),
+      constant([{:recursive, true} | :improper])
+    ])
+  end
+
   defp walked_files(fs) do
     fs |> VFS.walk("/") |> Enum.map(&elem(&1, 0)) |> MapSet.new()
   end
@@ -1186,7 +1384,9 @@ defmodule VFS.ContractsTest do
   defp kind_of({:error, %VFS.Error{kind: kind}}), do: kind
   defp kind_of(ok) when elem(ok, 0) == :ok, do: :ok
 
-  defp assert_ops_agree(fs, path, walked, context) do
+  defp assert_ops_agree(fs, path, walked, spec, ops) do
+    context = %{mount_table: spec, ops_so_far: ops}
+
     observed = %{
       exists?: fs |> VFS.exists?(path) |> elem(0),
       readdir: kind_of(VFS.readdir(fs, path)),
@@ -1223,7 +1423,9 @@ defmodule VFS.ContractsTest do
     context: #{inspect(context, pretty: true)}
     """
 
-    # Mutations must refuse a directory the same way a backend would.
+    # Mutations must refuse a directory the same way a backend would —
+    # and a synthetic directory is the mount table's to refuse, even
+    # where the covering mount is read-only and would have said :erofs.
     if type == :directory do
       mutations = %{
         write_file: kind_of(VFS.write_file(fs, path, "boom")),
@@ -1232,12 +1434,24 @@ defmodule VFS.ContractsTest do
         rm: kind_of(VFS.rm(fs, path))
       }
 
-      assert mutations == %{write_file: :eisdir, mkdir: :eexist, mkdir_p: :ok, rm: :eisdir},
-             """
-             #{inspect(path)} is a directory, but mutations treated it otherwise:
-             #{inspect(mutations)}
-             context: #{inspect(context, pretty: true)}
-             """
+      owner = directory_owner(spec, path)
+
+      expected =
+        case owner do
+          :read_only -> %{write_file: :erofs, mkdir: :erofs, mkdir_p: :erofs, rm: :erofs}
+          _ -> %{write_file: :eisdir, mkdir: :eexist, mkdir_p: :ok, rm: :eisdir}
+        end
+
+      assert mutations == expected, """
+      #{inspect(path)} is a directory answered by #{inspect(owner)}, but mutations said:
+      #{inspect(mutations)}
+      context: #{inspect(context, pretty: true)}
+      """
+
+      if owner == :table do
+        assert kind_of(VFS.rm(fs, path, recursive: true)) == :exdev,
+               "rm recursive: true crossed a mount boundary at #{inspect(path)}: #{inspect(context)}"
+      end
     end
   end
 

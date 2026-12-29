@@ -56,6 +56,23 @@ defmodule VFS do
   real *directory* at `/x` in the outer backend merges with the
   synthetic one (`readdir/2` lists both sets of names).
 
+  Three consequences worth knowing before relying on this:
+
+    * **A shadowed file still occupies its backend.** With a backend
+      file at `/x` and a mount at `/x/y`, `/x` stats as a directory and
+      `mkdir(fs, "/x", parents: true)` succeeds — but creating `/x/new`
+      is `:enotdir`, because the outer backend still holds a file at
+      `/x` and nothing reachable through the table can remove it. Only
+      `umount/2` of the mounts below clears it. Mount below a path the
+      outer backend holds as a file only if that is what you want.
+    * **The table answers before the covering mount does.** On a
+      synthetic directory under a read-only mount, `write_file/4` is
+      `:eisdir` and `rm/3` is `:eisdir` / `:exdev`, not `:erofs`.
+    * **`rm(fs, "/", recursive: true)` is `:exdev`** on any table with a
+      mount below the root. To clear a workspace, remove each mount's
+      contents: `readdir/2` the root and `rm/3` what it lists, mount by
+      mount.
+
   ## Telemetry events
 
   All under the `[:vfs, _, _]` prefix:
@@ -121,6 +138,7 @@ defmodule VFS do
 
     mp = VPath.normalize(mountpoint)
     others = Enum.reject(vfs.mounts, fn {p, _} -> p == mp end)
+    # BYTE length, not String.length/1: __synthetic_dir__/2's early exit depends on it.
     sorted = [{mp, backend} | others] |> Enum.sort_by(fn {p, _} -> -byte_size(p) end)
     %{vfs | mounts: sorted}
   end
@@ -160,6 +178,10 @@ defmodule VFS do
   `stream_read/3` directly when you need `:chunk_size`, `:byte_range`, or
   `:line_range` options.
 
+  A directory is `:eisdir`. In a mount table that includes any path
+  with a mount below it (a synthetic directory — see the moduledoc),
+  even where the backend above holds a file at that path.
+
   ## Examples
 
       iex> mem = VFS.Memory.new(%{"/hello.txt" => "hello"})
@@ -184,6 +206,10 @@ defmodule VFS do
 
   @doc """
   Open `path` for streaming read. See `VFS.Mountable.stream_read/3`.
+
+  A directory is `:eisdir` — in a mount table, including a synthetic
+  directory (a path with a mount below it; see the moduledoc), which
+  the table refuses without consulting any backend.
 
   ## Examples
 
@@ -308,6 +334,10 @@ defmodule VFS do
   @doc """
   Return whether `path` exists, plus the possibly cache-updated state.
 
+  In a mount table, a path with a mount below it (a synthetic directory
+  — see the moduledoc) exists, whether or not any backend has an entry
+  there.
+
   ## Examples
 
       iex> mem = VFS.Memory.new(%{"/note.txt" => "hi"})
@@ -320,6 +350,17 @@ defmodule VFS do
 
   @doc """
   Return metadata for `path`.
+
+  ## Mount tables
+
+  A path with a mount below it (a synthetic directory — see the
+  moduledoc) is always `{:ok, %VFS.Stat{type: :directory}, fs}`. If the
+  backend above also holds a directory there, its stat is returned.
+  Anything else the backend says is **replaced** by a synthetic stat
+  (`size: 0`, `mode: nil`, `mtime` the Unix epoch): a file there is
+  shadowed, and a backend *error* — `:eacces`, `:eio`, not only
+  `:enoent` — is not reported, because the directory exists regardless
+  of that backend. `readdir/2` does still surface such errors.
 
   ## Examples
 
@@ -339,6 +380,14 @@ defmodule VFS do
   a `Stream` for paginated or unbounded ones. Treat it as an Enumerable
   — `Enum.to_list/1` only when you know the listing is bounded,
   `Stream.take/2` when you don't. See `VFS.Mountable.readdir/2`.
+
+  In a mount table, a path with a mount below it (a synthetic directory
+  — see the moduledoc) lists the mount names beneath it, merged with the
+  backend's own entries when the backend above holds a directory there.
+  A backend that holds nothing there, or a file (`:enoent` / `:enotdir`),
+  contributes nothing; any other backend error (`:eacces`, `:eio`) is
+  returned, since answering with the mount names alone would silently
+  drop real entries.
   """
   @spec readdir(Mountable.t(), String.t()) ::
           {:ok, Enumerable.t(String.t()), Mountable.t()} | {:error, Error.t()}
@@ -523,6 +572,13 @@ defmodule VFS do
   Lazily walk the tree under `root`. Emits `{path, %VFS.Stat{}}` tuples.
   Telemetry: `[:vfs, :walk, :start | :stop]` (terminal — emitted on
   enumeration completion).
+
+  A mount table walks every mount at or below `root` and emits exactly
+  the paths `read_file/2` can reach: an entry another mount covers is
+  dropped, and so is a backend file at a path with a mount below it (a
+  synthetic directory — see the moduledoc), which `stat/2` calls a
+  directory. Synthetic directories themselves are not emitted, even
+  with `include_dirs: true`.
 
   ## Examples
 
@@ -993,12 +1049,16 @@ defimpl VFS.Mountable, for: VFS do
     end
   end
 
-  defp rm_synthetic_error(p, mp, false), do: Error.new(:eisdir, path: p, mount: mp)
-
   # The mounts below `p` cannot be removed by rm, and emptying several
   # backends is not atomic. Refuse outright rather than report success
   # for a directory that would still exist. See `VFS.rm/3`.
-  defp rm_synthetic_error(p, mp, true) do
+  #
+  # `recursive?` is whatever the caller put under `:recursive`, read by
+  # truthiness as `VFS.Memory` reads it — opts come from tool calls.
+  defp rm_synthetic_error(p, mp, recursive?) when recursive? in [false, nil],
+    do: Error.new(:eisdir, path: p, mount: mp)
+
+  defp rm_synthetic_error(p, mp, _truthy) do
     Error.new(:exdev,
       path: p,
       mount: mp,

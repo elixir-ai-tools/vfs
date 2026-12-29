@@ -463,6 +463,25 @@ defmodule VFSTest do
     end
   end
 
+  describe "synthetic directories: under a read-only covering mount" do
+    test "the mount table answers before the covering mount: :eisdir / :eexist / :exdev, not :erofs" do
+      fs =
+        VFS.new()
+        |> VFS.mount("/", VFS.Test.GitFake.commit(%{"/a" => "A"}))
+        |> VFS.mount("/x/y", VFS.Memory.new())
+
+      assert {:error, %Error{kind: :eisdir, mount: "/"}} = VFS.write_file(fs, "/x", "boom")
+      assert {:error, %Error{kind: :eexist, mount: "/"}} = VFS.mkdir(fs, "/x")
+      assert {:ok, ^fs} = VFS.mkdir(fs, "/x", parents: true)
+      assert {:error, %Error{kind: :eisdir, mount: "/"}} = VFS.rm(fs, "/x")
+      assert {:error, %Error{kind: :exdev, mount: "/"}} = VFS.rm(fs, "/x", recursive: true)
+
+      # Paths the read-only mount itself owns still say :erofs.
+      assert {:error, %Error{kind: :erofs}} = VFS.write_file(fs, "/a", "boom")
+      assert {:error, %Error{kind: :erofs}} = VFS.mkdir(fs, "/x/new")
+    end
+  end
+
   # Behaviour the mount table cannot make consistent on its own. Pinned
   # so a change is a decision, not an accident.
   describe "synthetic directories: pinned limitations" do
@@ -487,8 +506,19 @@ defmodule VFSTest do
         |> VFS.mount("/x/y", VFS.Memory.new())
 
       assert {:ok, %VFS.Stat{type: :directory}, _} = VFS.stat(fs, "/x")
+      assert {:ok, ^fs} = VFS.mkdir(fs, "/x", parents: true)
       assert {:error, %Error{kind: :enotdir, mount: "/"}} = VFS.write_file(fs, "/x/new", "n")
       assert {:error, %Error{kind: :enotdir, mount: "/"}} = VFS.mkdir(fs, "/x/new")
+      assert {:error, %Error{kind: :enotdir}} = VFS.mkdir(fs, "/x/new", parents: true)
+
+      # Nothing reachable through the table removes the file...
+      assert {:error, %Error{kind: :eisdir}} = VFS.rm(fs, "/x")
+      assert {:error, %Error{kind: :exdev}} = VFS.rm(fs, "/x", recursive: true)
+
+      # ...only umount of the mount below clears it.
+      fs = VFS.umount(fs, "/x/y")
+      assert {:ok, fs} = VFS.rm(fs, "/x")
+      assert {:ok, _fs} = VFS.write_file(fs, "/x/new", "n")
     end
 
     test "LIMITATION: rm recursive: true of a mountpoint empties the backend; the mountpoint remains" do
