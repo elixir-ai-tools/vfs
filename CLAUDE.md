@@ -86,7 +86,7 @@ If you ever materialize a binary to then re-stream it, you're doing it backwards
 
 ## Keep the protocol minimal — the bar for new ops is high
 
-The v0.1 protocol surface is **10 callbacks**: `exists?`, `stat`, `readdir`, `stream_read`, `walk`, `write_file`, `mkdir`, `rm`, `materialize`, `capabilities`.
+The protocol surface is **11 callbacks**: `exists?`, `stat`, `readdir`, `stream_read`, `walk`, `write_file`, `append_file`, `mkdir`, `rm`, `materialize`, `capabilities`. Ten shipped in 0.1.0; `append_file/3` was added in 0.1.1 (issue #4). It met the bar below: composed from `stream_read` + `write_file` it costs the size of the file on every append, and backends differ (`VFS.Memory` extends a binary in place; an object store or a database appends its own way). `VFS.Skeleton` supplies defaults for three of them — `walk/3`, `materialize/2`, `append_file/3` — so a `defimpl` that uses it writes eight; one that does not must define all eleven (`VFS.Default.walk/3` and `VFS.Default.append_file/3` are the one-line delegations).
 
 A new protocol op is justified only when:
 
@@ -100,7 +100,7 @@ Things that are explicitly **not** protocol ops:
 - `rename` — a `VFS` helper (`VFS.rename/3`, since 0.1.1), not a protocol op: a write then a remove, within one mount, `:exdev` across mounts. There is no `:rename` capability; a native rename would need a new callback, and that bar has not been met.
 - `lstat`, `readlink`, `symlink`, `link` — no v1 backend uses these. Add when there's a real consumer.
 - `chmod` — no real consumer yet. Memory tracks modes internally if needed; lift to a separate `VFS.Permissioned` protocol if a future backend cares.
-- `append_file` — composable from `read_file + write_file` at the consumer.
+- An `append: true` option on `write_file/4`, or an `:append` capability — rejected (PR #9). A backend ignores options it does not know, so an append sent as an option to a backend that did not implement it replaces the file. That is why `append_file/3` is a callback and takes no options.
 - `hash` — deferred to an optional secondary protocol if patterns recur.
 - `contents`, `diff` — **not protocol ops, but shipped as `VFS` helpers** (`VFS.contents/2`, `VFS.diff/3`): compositions of `walk/3` + `stat` sizes + `stream_read/3`, bounded by `:max_entries` / `:max_files` / `:max_bytes`. Only `:max_entries` bounds the traversal itself (it counts directories too); `:max_files` and `:max_bytes` count what is read. Both cover only what `walk/3` can list — a directory whose `readdir` fails is silently absent (pinned as a known limitation in `contracts_test.exs`). A backend-native diff (git tree diff, checksum pushdown) is still deferred to an optional secondary protocol if a real backend needs it.
 - `%VFS.Match{}` or any op-specific result struct — plain tuples in consumer code; named types are a consumer-side concern.
@@ -109,7 +109,7 @@ Backend-specific perf optimizations (e.g. an exgit pack-internal scanner) live i
 
 ## Capabilities
 
-`capabilities/1` returns `MapSet.t(atom)`. Documented atoms: `:read`, `:write`, `:mkdir` (write does not imply mkdir — flat-keyed backends like S3 support `:write` without it), `:native_walk`, `:native_stream_read`, `:lazy`. Don't introduce new ones without a concrete consumer that needs to branch on them.
+`capabilities/1` returns `MapSet.t(atom)`. Documented atoms: `:read`, `:write`, `:mkdir` (write does not imply mkdir — flat-keyed backends like S3 support `:write` without it), `:native_walk`, `:native_stream_read`, `:lazy`. Don't introduce new ones without a concrete consumer that needs to branch on them. There is no `:append`: appending is the `append_file/3` callback, which every backend has (natively or by the skeleton default), so there is nothing to branch on; `:write` covers it.
 
 `capabilities/1` of a mount table is the intersection across its mounts. To ask about one path — "does the mount that owns this accept writes?" — use `VFS.has_capabilities_at?(fs, path, :write)` (one capability or a list; all must be present), or `VFS.capabilities_at/2` to inspect the whole set. Both route like every other op (normalized path, longest mount, nested mount tables followed) and raise `ArgumentError` on a non-absolute path. A synthetic directory above a mountpoint has exactly `:read`; a path no mount owns has none. Neither is telemetry-instrumented.
 
@@ -124,6 +124,7 @@ VFS is a hot-path dep in agent loops. Observability is non-optional. Every publi
 | `[:vfs, :read_file, _]` | `%{path, impl}` | `%{duration, bytes}` |
 | `[:vfs, :stream_read, _]` | `%{path, impl, opts}` | `%{duration}` (open only; per-chunk not emitted) |
 | `[:vfs, :write_file, _]` | `%{path, impl, bytes}` | `%{duration}` |
+| `[:vfs, :append_file, _]` | `%{path, impl, bytes}` | `%{duration}` |
 | `[:vfs, :rename, _]` | `%{from, to, impl}` | `%{duration}` |
 | `[:vfs, :mkdir, _]` | `%{path, impl, opts}` | `%{duration}` |
 | `[:vfs, :rm, _]` | `%{path, impl, opts}` | `%{duration}` |
@@ -134,6 +135,8 @@ VFS is a hot-path dep in agent loops. Observability is non-optional. Every publi
 | `[:vfs, :cache, :hit]` / `[:vfs, :cache, :miss]` | `%{path, impl}` | `%{}` |
 
 On error the `:stop` event metadata also includes `%{error: %VFS.Error{...}}`.
+
+`append_file` emits only its own event: the helper calls the protocol callback directly, and the default implementation's read and write go through the protocol too, never through the instrumented helpers. `bytes` is the size of the appended content, not of the file.
 
 `rename` is a composition; it emits only its own event, not those of the read, write and remove inside it.
 
