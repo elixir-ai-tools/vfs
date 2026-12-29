@@ -16,12 +16,6 @@ working unchanged.
 
 ### Added
 
-  - **`VFS.append_file/3`** and the **`:append` capability**. A backend
-    that lists `:append` honours `append: true` on `write_file/4`;
-    `VFS.append_file/3` checks for it and otherwise reads and rewrites the
-    file. `VFS.Memory` lists it. The mount table refuses `append: true`
-    with `:enotsup` for a mount without the capability, instead of
-    forwarding an option the backend would ignore.
   - **`VFS.capabilities_at/2`**: the capabilities of the mount that owns a
     path, where `capabilities/1` of a mount table gives only what all its
     mounts share. Nested mount tables are followed. A synthetic directory
@@ -33,13 +27,6 @@ working unchanged.
     that owns this path accept writes?". Takes one capability or a list
     (all must be present; an empty list is `true`), and raises
     `ArgumentError` for anything else.
-  - Telemetry events `[:vfs, :append_file, :start | :stop | :exception]`
-    (`%{path, impl, bytes}`).
-
-### Changed
-
-  - `VFS.capabilities(VFS.Memory.new())` now includes `:append`. Code that
-    compares the set for equality needs the new entry.
 
 ## [0.1.0] - 2026-06-12
 
