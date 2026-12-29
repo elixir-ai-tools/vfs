@@ -10,6 +10,21 @@ will always be flagged here.
 
 ## [Unreleased]
 
+Additions requested by the `lua` package (issue #4). Nothing here changes an
+existing `VFS.Mountable` callback; a backend written against 0.1.0 keeps
+working unchanged.
+
+### Changed
+
+  - **`VFS.Memory` keeps a directory index** (issue #4, item 1). "Is this a
+    directory", `exists?/2`, `stat/2` and `readdir/2` no longer scan every
+    key, so writing N files and `VFS.Memory.new/1` are linear in N instead
+    of quadratic, and a miss costs the same however many files exist. No
+    public function changed. The struct gains a `children` field; a struct
+    written by hand without it is indexed by the first operation. Locked in
+    by properties in `test/vfs/contracts_test.exs` that compare the index
+    with a full scan after every step of a random history.
+
 ## [0.1.0] - 2026-06-12
 
 First public release.

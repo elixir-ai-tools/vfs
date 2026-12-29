@@ -15,6 +15,20 @@ defmodule VFS.Memory do
   implicit directory makes it disappear; an explicit directory persists
   until removed via `rm/3` with `recursive: true`.
 
+  ## The directory index
+
+  `children` maps every directory that has entries to the names directly
+  under it (as the keys of an inner map). It is derived from `tree` and
+  `dirs` and kept current by every write, remove and mkdir, so `exists?/2`,
+  `stat/2` and `readdir/2` cost the same however many files the backend
+  holds.
+
+  Build values with `new/1` and change them through the protocol. A struct
+  written by hand without `:children` (`%VFS.Memory{tree: ...}`) is indexed
+  by the first operation on it, which returns the indexed struct like any
+  other threaded state. Editing `tree` or `dirs` of a struct that already
+  has an index is not supported: the index would no longer match.
+
   ## Construction
 
       iex> mem = VFS.Memory.new(%{"/foo/bar" => "hello"})
@@ -29,10 +43,19 @@ defmodule VFS.Memory do
   @type t :: %__MODULE__{
           tree: %{VFS.Path.t() => binary},
           dirs: MapSet.t(VFS.Path.t()),
-          mtimes: %{VFS.Path.t() => DateTime.t()}
+          mtimes: %{VFS.Path.t() => DateTime.t()},
+          children: index() | nil
         }
 
-  defstruct tree: %{}, dirs: MapSet.new(), mtimes: %{}
+  # Names are the keys of the inner map (the values are unused): a plain
+  # map keeps the index free of opaque terms and makes "is it empty" a
+  # guard-safe `map_size/1`.
+  @typep index :: %{VFS.Path.t() => %{String.t() => []}}
+
+  # `children: nil` means "not indexed yet": that is what a hand-built
+  # struct gets, and the impl's `indexed/1` builds the index from `tree` and
+  # `dirs`.
+  defstruct tree: %{}, dirs: MapSet.new(), mtimes: %{}, children: nil
 
   @doc """
   Build a fresh in-memory FS, optionally seeded with files.
@@ -78,13 +101,39 @@ defmodule VFS.Memory do
 
     now = DateTime.utc_now()
 
-    Enum.reduce(normalized, %__MODULE__{}, fn {path, content}, mem ->
+    Enum.reduce(normalized, %__MODULE__{children: %{}}, fn {path, content}, mem ->
       %{
         mem
         | tree: Map.put(mem.tree, path, content),
-          mtimes: Map.put(mem.mtimes, path, now)
+          mtimes: Map.put(mem.mtimes, path, now),
+          children: __link__(mem.children, path)
       }
     end)
+  end
+
+  # ── directory index ──
+  #
+  # Invariant: `children` has a key for a directory iff it has entries,
+  # and every file, explicit directory and key other than "/" is named in
+  # its parent's set. `__link__/2` and the impl's `unlink/3` both rely on it
+  # to stop climbing at the first ancestor that needs no change, which
+  # keeps them O(depth) instead of O(files).
+
+  @doc false
+  @spec __link__(index(), VFS.Path.t()) :: index()
+  def __link__(children, "/"), do: children
+
+  def __link__(children, path) do
+    parent = VFS.Path.dirname(path)
+    name = VFS.Path.basename(path)
+
+    case children do
+      %{^parent => names} ->
+        %{children | parent => Map.put(names, name, [])}
+
+      _ ->
+        children |> Map.put(parent, %{name => []}) |> __link__(parent)
+    end
   end
 
   # Seeds come from external sources (config files, DB dumps,
@@ -115,22 +164,24 @@ defmodule VFS.Memory do
             "VFS.Memory seed cannot contain \"/\" as a file — root is always a directory."
     end
 
-    paths = Map.keys(normalized)
-
-    Enum.each(paths, fn parent ->
-      prefix = parent <> "/"
-
-      Enum.each(paths, fn child ->
-        if child != parent and String.starts_with?(child, prefix) do
-          raise ArgumentError,
-                "VFS.Memory seed has conflicting paths: #{inspect(parent)} is a file but " <>
-                  "#{inspect(child)} places a child under it. A path cannot be both a file " <>
-                  "and a directory."
-        end
-      end)
+    # Climbing each path's ancestors is O(paths * depth); comparing every
+    # pair of paths was quadratic in the seed size.
+    Enum.each(normalized, fn {child, _} ->
+      if parent = file_above(normalized, VFS.Path.dirname(child)) do
+        raise ArgumentError,
+              "VFS.Memory seed has conflicting paths: #{inspect(parent)} is a file but " <>
+                "#{inspect(child)} places a child under it. A path cannot be both a file " <>
+                "and a directory."
+      end
     end)
 
     :ok
+  end
+
+  defp file_above(_files, "/"), do: nil
+
+  defp file_above(files, path) do
+    if Map.has_key?(files, path), do: path, else: file_above(files, VFS.Path.dirname(path))
   end
 end
 
@@ -144,11 +195,13 @@ defimpl VFS.Mountable, for: VFS.Memory do
   @epoch DateTime.from_unix!(0)
 
   def exists?(%Memory{} = mem, path) do
+    mem = indexed(mem)
     p = VFS.Path.normalize(path)
     {Map.has_key?(mem.tree, p) or directory?(mem, p), mem}
   end
 
   def stat(%Memory{} = mem, path) do
+    mem = indexed(mem)
     p = VFS.Path.normalize(path)
 
     cond do
@@ -171,17 +224,12 @@ defimpl VFS.Mountable, for: VFS.Memory do
   end
 
   def readdir(%Memory{} = mem, path) do
+    mem = indexed(mem)
     p = VFS.Path.normalize(path)
 
     cond do
       directory?(mem, p) ->
-        prefix = if p == "/", do: "/", else: p <> "/"
-
-        names =
-          (mem.tree |> Map.keys() |> children_under(prefix)) ++
-            (mem.dirs |> MapSet.to_list() |> children_under(prefix))
-
-        {:ok, names |> Enum.uniq() |> Enum.sort(), mem}
+        {:ok, mem.children |> Map.get(p, %{}) |> Map.keys() |> Enum.sort(), mem}
 
       Map.has_key?(mem.tree, p) ->
         {:error, Error.new(:enotdir, path: p)}
@@ -192,6 +240,7 @@ defimpl VFS.Mountable, for: VFS.Memory do
   end
 
   def stream_read(%Memory{} = mem, path, opts) do
+    mem = indexed(mem)
     p = VFS.Path.normalize(path)
 
     case Map.fetch(mem.tree, p) do
@@ -209,6 +258,7 @@ defimpl VFS.Mountable, for: VFS.Memory do
   end
 
   def write_file(%Memory{} = mem, path, content, _opts) when is_binary(content) do
+    mem = indexed(mem)
     p = VFS.Path.normalize(path)
 
     cond do
@@ -225,12 +275,14 @@ defimpl VFS.Mountable, for: VFS.Memory do
          %{
            mem
            | tree: Map.put(mem.tree, p, content),
-             mtimes: Map.put(mem.mtimes, p, now)
+             mtimes: Map.put(mem.mtimes, p, now),
+             children: Memory.__link__(mem.children, p)
          }}
     end
   end
 
   def mkdir(%Memory{} = mem, path, opts) do
+    mem = indexed(mem)
     p = VFS.Path.normalize(path)
     parents? = Keyword.get(opts, :parents, false)
 
@@ -262,6 +314,7 @@ defimpl VFS.Mountable, for: VFS.Memory do
   end
 
   def rm(%Memory{} = mem, path, opts) do
+    mem = indexed(mem)
     p = VFS.Path.normalize(path)
     recursive? = Keyword.get(opts, :recursive, false)
 
@@ -271,7 +324,8 @@ defimpl VFS.Mountable, for: VFS.Memory do
          %{
            mem
            | tree: Map.delete(mem.tree, p),
-             mtimes: Map.delete(mem.mtimes, p)
+             mtimes: Map.delete(mem.mtimes, p),
+             children: unlink(mem.children, mem.dirs, p)
          }}
 
       directory?(mem, p) and p != "/" ->
@@ -280,7 +334,9 @@ defimpl VFS.Mountable, for: VFS.Memory do
           else: {:error, Error.new(:eisdir, path: p)}
 
       p == "/" ->
-        if recursive?, do: {:ok, %Memory{}}, else: {:error, Error.new(:eisdir, path: p)}
+        if recursive?,
+          do: {:ok, %Memory{children: %{}}},
+          else: {:error, Error.new(:eisdir, path: p)}
 
       true ->
         {:error, Error.new(:enoent, path: p)}
@@ -293,14 +349,35 @@ defimpl VFS.Mountable, for: VFS.Memory do
 
   defp directory?(_mem, "/"), do: true
 
-  defp directory?(%Memory{tree: tree, dirs: dirs}, path) do
-    MapSet.member?(dirs, path) or has_descendants?(Map.keys(tree), path) or
-      has_descendants?(MapSet.to_list(dirs), path)
+  # Implicit directories are exactly the keys of the index; an explicit
+  # one may be empty, and then only `dirs` knows it.
+  defp directory?(%Memory{dirs: dirs, children: children}, path) do
+    is_map_key(children, path) or MapSet.member?(dirs, path)
   end
 
-  defp has_descendants?(paths, dir) do
-    prefix = dir <> "/"
-    Enum.any?(paths, &String.starts_with?(&1, prefix))
+  # A struct written by hand has no index yet (`children: nil`); build it
+  # once here and thread it back like any other state.
+  defp indexed(%Memory{children: nil} = mem) do
+    from_files = Enum.reduce(mem.tree, %{}, fn {path, _}, acc -> Memory.__link__(acc, path) end)
+    %{mem | children: Enum.reduce(mem.dirs, from_files, &Memory.__link__(&2, &1))}
+  end
+
+  defp indexed(%Memory{} = mem), do: mem
+
+  # Takes `path` out of the index, with every implicit ancestor it leaves
+  # empty. Relies on the invariant documented in `VFS.Memory`.
+  defp unlink(children, _dirs, "/"), do: children
+
+  defp unlink(children, dirs, path) do
+    parent = VFS.Path.dirname(path)
+    names = children |> Map.get(parent, %{}) |> Map.delete(VFS.Path.basename(path))
+
+    cond do
+      map_size(names) > 0 -> Map.put(children, parent, names)
+      # An explicit directory outlives its last entry, so its own link stays.
+      MapSet.member?(dirs, parent) -> Map.delete(children, parent)
+      true -> children |> Map.delete(parent) |> unlink(dirs, parent)
+    end
   end
 
   defp ancestor_is_file?(%Memory{tree: tree}, path) do
@@ -314,20 +391,15 @@ defimpl VFS.Mountable, for: VFS.Memory do
     [parent | ancestors(parent)]
   end
 
-  defp children_under(paths, prefix) do
-    Enum.flat_map(paths, fn p ->
-      if p != prefix and String.starts_with?(p, prefix) do
-        rest = String.replace_prefix(p, prefix, "")
-        [rest |> String.split("/", parts: 2) |> hd()]
-      else
-        []
-      end
-    end)
-  end
-
   defp put_dir(mem, path) do
     now = DateTime.utc_now()
-    %{mem | dirs: MapSet.put(mem.dirs, path), mtimes: Map.put(mem.mtimes, path, now)}
+
+    %{
+      mem
+      | dirs: MapSet.put(mem.dirs, path),
+        mtimes: Map.put(mem.mtimes, path, now),
+        children: Memory.__link__(mem.children, path)
+    }
   end
 
   defp mkdir_p(mem, "/"), do: mem
@@ -344,12 +416,14 @@ defimpl VFS.Mountable, for: VFS.Memory do
 
   defp rm_recursive(%Memory{} = mem, path) do
     prefix = path <> "/"
+    dirs = drop_prefixed_set(mem.dirs, path, prefix)
 
     %{
       mem
       | tree: drop_prefixed(mem.tree, path, prefix),
-        dirs: drop_prefixed_set(mem.dirs, path, prefix),
-        mtimes: drop_prefixed(mem.mtimes, path, prefix)
+        dirs: dirs,
+        mtimes: drop_prefixed(mem.mtimes, path, prefix),
+        children: mem.children |> drop_prefixed(path, prefix) |> unlink(dirs, path)
     }
   end
 
