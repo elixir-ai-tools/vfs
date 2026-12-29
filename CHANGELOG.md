@@ -14,6 +14,20 @@ Additions requested by the `lua` package (issue #4). Nothing here changes an
 existing `VFS.Mountable` callback; a backend written against 0.1.0 keeps
 working unchanged.
 
+### Added
+
+  - **`VFS.capabilities_at/2`**: the capabilities of the mount that owns a
+    path, where `capabilities/1` of a mount table gives only what all its
+    mounts share. Nested mount tables are followed. A synthetic directory
+    above a mountpoint has exactly `:read`; a path no mount owns has none.
+    A path that is not absolute raises `ArgumentError`, like in the other
+    helpers.
+  - **`VFS.has_capabilities_at?/3`**: the predicate over it, for a gate:
+    `VFS.has_capabilities_at?(fs, path, :write)` answers "does the mount
+    that owns this path accept writes?". Takes one capability or a list
+    (all must be present; an empty list is `true`), and raises
+    `ArgumentError` for anything else.
+
 ### Changed
 
   - **`VFS.Memory` keeps a directory index** (issue #4, item 1). "Is this a
