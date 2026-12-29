@@ -113,8 +113,10 @@ defmodule VFS.Default do
 
   Every append reads and rewrites the whole file, so its cost is the size
   of the file, and `n` appends to one file cost on the order of `n²`
-  bytes moved. That is the price of working on any backend; a backend
-  that can append in place overrides `append_file/3`.
+  bytes moved. The old content and the new whole exist at the same time,
+  so one append needs about twice the file's size in memory at its peak
+  (50 MB more for a 50 MB file). That is the price of working on any
+  backend; a backend that can append in place overrides `append_file/3`.
 
   ## Not atomic
 

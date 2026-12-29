@@ -341,8 +341,15 @@ defmodule VFS do
   `:erofs`, a path no mount owns is `:enoent`. On an error nothing is
   written. Appending an empty binary to a missing file creates it empty.
 
-  `content` must be a binary and `path` an absolute path; anything else
-  raises `ArgumentError`.
+  One exception to "the same errors": a backend that takes the default
+  append and has no `:write` in its capabilities is refused with
+  `:erofs` without being called, whatever its `write_file/4` would
+  answer. See `VFS.Default.append_file/3`.
+
+  A `content` that is not a binary, or a `path` that is not an absolute
+  path, raises `ArgumentError`. That covers those two arguments only: a
+  first argument that is not a struct raises `FunctionClauseError`, as
+  in the other helpers.
 
   ## Cost
 
@@ -358,7 +365,9 @@ defmodule VFS do
       is still quadratic. See "Appending" in `VFS.Memory`.
     * A backend without an append of its own gets the default,
       `VFS.Default.append_file/3`: it reads the whole file and writes it
-      back, so every append costs the size of the file. On a backend
+      back, so every append costs the size of the file, and holds the
+      old and the new content at once (about twice the file's size in
+      memory at its peak). On a backend
       whose data lives outside its struct that pair is not atomic: a
       change another writer makes between the read and the write is
       lost.

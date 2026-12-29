@@ -26,6 +26,12 @@ defmodule VFS.Skeleton do
   with `{:error, VFS.Error.new(:erofs, ...)}`; the default
   `append_file/3` refuses for them (see `VFS.Default.append_file/3`).
 
+  That refusal is always `:erofs`, decided from `capabilities/1` alone.
+  A backend that refuses writes with `:enotsup`, or accepts writes
+  without listing `:write`, must override `append_file/3`: until it
+  does, the conformance suite fails it, because an append is not
+  refused as its `write_file/4` refuses.
+
   A `defimpl` that does not use the skeleton gets the same defaults by
   delegating, one line each:
 

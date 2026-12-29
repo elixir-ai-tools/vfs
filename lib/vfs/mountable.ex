@@ -198,6 +198,14 @@ defprotocol VFS.Mountable do
   `:enotsup` on a backend that does not write), the same updated impl on
   success. Appending an empty binary to a missing file creates it empty.
 
+  The default keeps that promise only for a backend whose
+  `capabilities/1` is accurate about `:write`: without `:write` there it
+  answers `:erofs` itself and never calls the backend. A backend that
+  refuses writes with `:enotsup`, accepts writes without listing
+  `:write`, or wraps a mount table (whose capabilities are an
+  intersection) must implement `append_file/3` itself. See
+  `VFS.Default.append_file/3`.
+
   It is a callback, and not a `write_file/4` option, because a backend
   ignores options it does not know: an append sent as an option to a
   backend that did not implement it would replace the file. It takes no
@@ -207,7 +215,8 @@ defprotocol VFS.Mountable do
   `VFS.Skeleton` supplies a default, `VFS.Default.append_file/3`: read
   the file with the impl's own `stream_read/3`, then write old and new
   content together with its own `write_file/4`. That default costs the
-  size of the file on every append and, on a backend whose data lives
+  size of the file on every append (and about twice that in memory at
+  its peak) and, on a backend whose data lives
   outside its struct, is not atomic (another writer's change between the
   read and the write is lost). Implement this natively where the store
   can append (`VFS.Memory` does; an object store with an append call or

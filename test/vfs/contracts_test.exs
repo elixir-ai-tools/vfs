@@ -1378,6 +1378,50 @@ defmodule VFS.ContractsTest do
                VFS.Default.append_file(svc, "/dir", "no")
     end
 
+    # The data-safety half of the default: when the old content cannot be
+    # read, writing the new content alone would REPLACE the file. ReadFails
+    # lists `:write`, fails every read of an existing file, and its
+    # `write_file/4` works and reports each call to this process.
+    property "a failed read of an existing file never becomes a write: the error is returned, the file kept" do
+      kinds = [:eio, :eacces, :eloop, :einval, :eisdir, :enotdir, :enotsup, :exdev, :eexist, :erofs]
+
+      check all kind <- member_of(kinds),
+                content <- binary(max_length: 8),
+                max_runs: 60 do
+        backend = VFS.Test.ReadFails.new(%{"/log" => "precious"}, kind)
+        assert :write in VFS.capabilities(backend)
+        table = VFS.new() |> VFS.mount("/m", backend)
+        nested = VFS.new() |> VFS.mount("/n", table)
+
+        results = [
+          {VFS.Default.append_file(backend, "/log", content), "/log"},
+          {VFS.Mountable.append_file(backend, "/log", content), "/log"},
+          {VFS.append_file(backend, "/log", content), "/log"},
+          {VFS.Mountable.append_file(table, "/m/log", content), "/m/log"},
+          {VFS.append_file(table, "/m/log", content), "/m/log"},
+          {VFS.append_file(nested, "/n/m/log", content), "/n/m/log"}
+        ]
+
+        for {result, path} <- results do
+          assert {:error, %VFS.Error{kind: ^kind, path: ^path}} = result
+        end
+
+        refute_received {:write_file, _path}
+
+        for {_mp, %VFS.Test.ReadFails{inner: inner}} <- [{"/", backend} | VFS.mounts(table)] do
+          assert {:ok, "precious", _} = VFS.read_file(inner, "/log")
+        end
+      end
+    end
+
+    test "the read-failing fixture does write: a missing file is created, and the write is seen" do
+      backend = VFS.Test.ReadFails.new(%{"/log" => "precious"}, :eio)
+      assert {:ok, backend} = VFS.append_file(backend, "/new", "first")
+      assert_received {:write_file, "/new"}
+      assert {:ok, "first", _} = VFS.read_file(backend.inner, "/new")
+      assert {:error, %VFS.Error{kind: :eio}} = VFS.read_file(backend, "/new")
+    end
+
     test "normalizes the path and raises ArgumentError for one that is not absolute" do
       {:ok, svc} = VFS.Default.append_file(VFS.Test.AppService.new(), "/a/../log", "x")
       assert svc.storage == %{"/log" => "x"}
