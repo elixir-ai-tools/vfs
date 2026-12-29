@@ -395,7 +395,10 @@ defmodule VFS do
     * any other path has no capabilities at all.
 
   A path that a mount owns is answered by that mount, also when it is an
-  ancestor of a deeper mountpoint.
+  ancestor of a deeper mountpoint. Such a path is a directory the mount
+  table answers for at any level of nesting, so its answer always
+  includes `:read`, even when the owning mount (a nested mount table
+  with nothing there) has none; `:write` is never added.
 
   This is the form for inspecting the whole set. To gate one operation,
   `has_capabilities_at?/3` is the usual call:
@@ -424,17 +427,21 @@ defmodule VFS do
   def capabilities_at(impl, path), do: owner_capabilities(impl, VPath.normalize(path))
 
   defp owner_capabilities(%__MODULE__{} = vfs, path) do
-    case __resolve__(vfs, path) do
-      {:ok, _mp, sub, backend} -> owner_capabilities(backend, sub)
-      :no_mount -> unowned_capabilities(__synthetic_dir__(vfs, path))
-    end
+    owned =
+      case __resolve__(vfs, path) do
+        {:ok, _mp, sub, backend} -> owner_capabilities(backend, sub)
+        :no_mount -> MapSet.new()
+      end
+
+    # The table itself lists and stats a synthetic directory, whatever
+    # the owning mount has there (a nested table may have nothing). It
+    # is never written, so only `:read` is added. `Enum.into/2` and not
+    # `MapSet.put/2`: Dialyzer reports `MapSet.put(owned, :read)` here
+    # as `call_without_opaque`.
+    if __synthetic_dir__(vfs, path), do: Enum.into([:read], owned), else: owned
   end
 
   defp owner_capabilities(impl, _path), do: Mountable.capabilities(impl)
-
-  # A synthetic directory can be listed and stat'ed but never written.
-  defp unowned_capabilities(true), do: MapSet.new([:read])
-  defp unowned_capabilities(false), do: MapSet.new()
 
   @doc """
   Return whether the backend that owns `path` has every capability asked

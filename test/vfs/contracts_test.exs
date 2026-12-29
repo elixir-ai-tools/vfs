@@ -506,6 +506,25 @@ defmodule VFS.ContractsTest do
       assert :write in VFS.capabilities_at(fs, "/n/a/b/f")
     end
 
+    test "a synthetic directory of the outer table is readable when a nested table owns the path" do
+      inner = VFS.new() |> VFS.mount("/a/b", VFS.Memory.new())
+      fs = VFS.new() |> VFS.mount("/n", inner) |> VFS.mount("/n/x/y", VFS.Memory.new())
+
+      assert {true, _} = VFS.exists?(fs, "/n/x")
+      assert {:ok, ["y"], _} = VFS.readdir(fs, "/n/x")
+      assert VFS.capabilities_at(fs, "/n/x") == MapSet.new([:read])
+      assert VFS.capabilities_at(fs, "/n/z") == MapSet.new()
+    end
+
+    test "a synthetic directory is readable when an empty nested table owns the root" do
+      fs = VFS.new() |> VFS.mount("/", VFS.new()) |> VFS.mount("/a/b", VFS.Memory.new())
+
+      assert VFS.capabilities_at(fs, "/") == MapSet.new([:read])
+      assert VFS.capabilities_at(fs, "/a") == MapSet.new([:read])
+      assert VFS.capabilities_at(fs, "/c") == MapSet.new()
+      assert :write in VFS.capabilities_at(fs, "/a/b")
+    end
+
     test "a path a mount owns is answered by that mount even above a deeper mount" do
       fs =
         VFS.new()
@@ -571,6 +590,12 @@ defmodule VFS.ContractsTest do
         # And the claim callers act on, against what a write really does.
         assert :write in caps == write_accepted?(fs, path),
                "write gate disagrees with write_file for #{inspect(spec)} at #{inspect(path)}"
+
+        # A directory the table answers for can at least be read.
+        if directory?(fs, path) do
+          assert :read in caps,
+                 "a directory without :read for #{inspect(spec)} at #{inspect(path)}"
+        end
       end
     end
 
@@ -1291,11 +1316,13 @@ defmodule VFS.ContractsTest do
 
   # ── capabilities_at/2 routing: generators and an independent model ──
 
-  @routing_mountpoints ["/", "/ro", "/ro/tmp", "/svc", "/a/b", "/n"]
+  # `/n/x/y` puts an outer mount under `/n`, so that when `/n` is a nested
+  # table the outer table's synthetic `/n/x` lies inside it.
+  @routing_mountpoints ["/", "/ro", "/ro/tmp", "/svc", "/a/b", "/n", "/n/x/y"]
 
   # Segments chosen to collide: `..`, `.`, empty segments (a doubled
   # slash), mountpoint names, and names that merely extend one.
-  @routing_segments ["ro", "rox", "ro2", "tmp", "tmpx", "svc", "a", "b", "ab", "n", "f"] ++
+  @routing_segments ["ro", "rox", "ro2", "tmp", "tmpx", "svc", "a", "b", "ab", "n", "x", "y", "f"] ++
                       ["..", ".", ""]
 
   defp leaf_kind, do: member_of([:memory, :read_only, :app_service])
@@ -1343,6 +1370,8 @@ defmodule VFS.ContractsTest do
     |> Enum.reverse()
   end
 
+  # The owner's answer, plus `:read` wherever this table itself answers
+  # for the path as a directory above one of its mounts.
   defp model_capabilities(spec, segments) do
     owners =
       for {mp, kind} <- spec,
@@ -1350,19 +1379,30 @@ defmodule VFS.ContractsTest do
           List.starts_with?(segments, mp_segments),
           do: {length(mp_segments), mp_segments, kind}
 
-    case Enum.max_by(owners, &elem(&1, 0), fn -> nil end) do
-      {_, mp_segments, {:nested, inner}} ->
-        model_capabilities(inner, Enum.drop(segments, length(mp_segments)))
+    owned =
+      case Enum.max_by(owners, &elem(&1, 0), fn -> nil end) do
+        {_, mp_segments, {:nested, inner}} ->
+          model_capabilities(inner, Enum.drop(segments, length(mp_segments)))
 
-      {_, _, kind} ->
-        VFS.capabilities(routing_backend(kind))
+        {_, _, kind} ->
+          VFS.capabilities(routing_backend(kind))
 
-      nil ->
-        above_a_mount? =
-          Enum.any?(spec, fn {mp, _} -> List.starts_with?(model_segments(mp), segments) end)
+        nil ->
+          MapSet.new()
+      end
 
-        if above_a_mount?, do: MapSet.new([:read]), else: MapSet.new()
-    end
+    strictly_above_a_mount? =
+      Enum.any?(spec, fn {mp, _} ->
+        mp_segments = model_segments(mp)
+        mp_segments != segments and List.starts_with?(mp_segments, segments)
+      end)
+
+    if strictly_above_a_mount?, do: MapSet.put(owned, :read), else: owned
+  end
+
+  defp directory?(fs, path) do
+    match?({true, _}, VFS.exists?(fs, path)) and
+      match?({:ok, %VFS.Stat{type: :directory}, _}, VFS.stat(fs, path))
   end
 
   # Whether the mount that owns `path` takes a write. A refusal by the

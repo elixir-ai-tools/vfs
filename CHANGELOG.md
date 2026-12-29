@@ -68,6 +68,15 @@ working unchanged.
     outer backend holds a file at such a path (previously `:regular`
     and listed).
 
+- **`VFS.capabilities_at/2` reported no capabilities for some synthetic
+  directories.** A path that is a directory only because a mount sits
+  below it, but that a nested mount table with nothing there owns
+  (`/n/x` with a nested table at `/n` and a mount at `/n/x/y`; `/` and
+  `/a` with an empty nested table at `/` and a mount at `/a/b`), got the
+  empty set although `exists?/2`, `stat/2` and `readdir/2` answer for
+  it. A synthetic directory at any level of the table now reports at
+  least `:read`; `:write` is never added.
+
 ## [0.1.0] - 2026-06-12
 
 First public release.
