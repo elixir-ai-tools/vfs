@@ -520,8 +520,9 @@ defmodule VFS do
   > The result covers the files `walk/3` yields, and the default `walk/3`
   > skips a directory whose `readdir/2` fails, without an error. The
   > files under such a directory are **absent from the result and the
-  > call still succeeds**. A complete-looking map is not proof that every
-  > directory was listable.
+  > call still succeeds**. A failing `stat/2` is swallowed the same way:
+  > a file whose `stat/2` fails is absent too. A complete-looking map is
+  > not proof that every directory was listable.
 
   ## Options
 
@@ -529,10 +530,18 @@ defmodule VFS do
   large (a database, an object store) or unbounded. Each option is a
   non-negative integer or `:infinity` (the default):
 
-    * `:max_entries` — the most entries the walk may visit: every file
-      and every directory, the root included.
+    * `:max_entries` — the most entries `walk/3` may yield, files and
+      directories alike. It counts what the walk yields: a backend with
+      its own `walk/3` that does not honour `include_dirs: true` has
+      only its files counted, and a mount table whose root is not itself
+      mounted does not yield the synthetic directories above its mounts
+      (`/` included).
     * `:max_files` — the most regular files in the result.
     * `:max_bytes` — the most bytes to read in total.
+
+  A name that `readdir/2` repeats counts once against `:max_files` and
+  `:max_bytes` but every time against `:max_entries`, so a listing that
+  repeats one name forever is stopped only by `:max_entries`.
 
   Anything else — a negative or non-integer value, an unknown key, a key
   given twice, options that are not a keyword list — is
@@ -540,17 +549,22 @@ defmodule VFS do
 
   ### Which bound guarantees termination
 
-    * `:max_entries` stops any walk that keeps yielding entries. It is
-      the one to set against a backend you do not control.
+  Against a backend you do not control, set `:max_entries` **and**
+  `:max_bytes` together. Neither is enough alone:
+
+    * `:max_entries` stops any walk that keeps yielding entries. It does
+      not stop a single file whose stream never ends.
     * `:max_files` stops the call only if regular files keep appearing.
       An endless tree of directories never reaches it.
-    * `:max_bytes` bounds the bytes read. By itself it does not bound
-      the traversal: directories and zero-byte files never add to it.
+    * `:max_bytes` bounds the bytes read, so it stops a file whose
+      stream keeps producing bytes. By itself it does not bound the
+      traversal: directories and zero-byte files never add to it.
 
-  No bound can stop a walk that runs forever *without yielding* — an
-  unbounded subtree hidden behind a longer mount, whose entries the
-  mount table discards one by one. `walk/3 |> Enum.take/2` hangs on the
-  same input.
+  No bound can stop a backend that never produces anything to count.
+  The known causes are an unbounded listing whose entries are all
+  dropped before they are yielded (shadowed by another mount, or with a
+  `stat/2` that fails), and a file stream that yields empty chunks
+  forever. `walk/3 |> Enum.take/2` hangs on the first of these too.
 
   ## Errors
 
@@ -632,25 +646,42 @@ defmodule VFS do
   > error. A directory that cannot be listed is **absent from that
   > side**: if it is unlistable only in `later`, its files are reported
   > as `removed`; only in `before`, as `added`; in both, changes under
-  > it are **not reported at all**. An empty diff is not proof that
-  > nothing changed under a directory you cannot list.
+  > it are **not reported at all**. A failing `stat/2` is swallowed the
+  > same way, so a file whose `stat/2` fails in `later` is reported as
+  > `removed`. An empty diff is not proof that nothing changed under a
+  > directory you cannot list.
 
   ## Bounds
 
   `diff/3` lists both sides completely before it reads a byte. Against
-  a side that may be unbounded, set `:max_entries`: it is the bound that
-  stops the listing. `:max_bytes` alone never does, because no bytes
-  are read until both listings end; `:max_files` does only if regular
-  files keep appearing.
+  a backend you do not control, set `:max_entries` **and** `:max_bytes`
+  together. `:max_entries` stops a listing that keeps yielding entries;
+  `:max_bytes` alone never does, because no bytes are read until both
+  listings end, and `:max_files` does only if regular files keep
+  appearing. `:max_entries` alone does not stop a single file whose
+  stream never ends; `:max_bytes` does, once the file produces bytes.
+
+  As in `contents/2`, no bound can stop a backend that never produces
+  anything to count: an unbounded listing whose entries are all dropped
+  before they are yielded (shadowed by another mount, or with a `stat/2`
+  that fails), or a file stream that yields empty chunks forever.
 
   The options are those of `contents/2`, validated the same way, each a
   non-negative integer or `:infinity` (the default):
 
-    * `:max_entries` — the most entries the walk may visit on *either*
-      side: files and directories, the root included.
+    * `:max_entries` — the most entries `walk/3` may yield on *either*
+      side, files and directories alike. It counts what the walk yields:
+      a backend with its own `walk/3` that does not honour
+      `include_dirs: true` has only its files counted, and a mount table
+      whose root is not itself mounted does not yield the synthetic
+      directories above its mounts (`/` included).
     * `:max_files` — the most regular files on *either* side.
     * `:max_bytes` — the most bytes to read in total, both sides
       together.
+
+  A name that `readdir/2` repeats counts once against `:max_files` and
+  `:max_bytes` but every time against `:max_entries`, so a listing that
+  repeats one name forever is stopped only by `:max_entries`.
 
   ## What is read
 
