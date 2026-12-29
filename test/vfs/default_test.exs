@@ -5,6 +5,8 @@ defmodule VFS.DefaultTest do
   """
   use ExUnit.Case, async: true
 
+  doctest VFS.Default
+
   test "walk on a non-existent root yields an empty stream" do
     fs = VFS.Memory.new()
     assert VFS.Default.walk(fs, "/does/not/exist", []) |> Enum.to_list() == []
@@ -18,5 +20,63 @@ defmodule VFS.DefaultTest do
     paths = VFS.Default.walk(fs, "/", []) |> Enum.map(&elem(&1, 0))
     assert "/ok" in paths
     refute Enum.any?(paths, &String.starts_with?(&1, "/borked/"))
+  end
+
+  describe "strict: true" do
+    test "yields the readdir error in place of the subtree and carries on" do
+      fs = VFS.Test.UnreadableDir.new()
+
+      assert [
+               {"/", %VFS.Stat{type: :directory}},
+               {"/borked", %VFS.Stat{type: :directory}},
+               {:error, %VFS.Error{kind: :eacces, path: "/borked"}},
+               {"/ok", %VFS.Stat{type: :regular}}
+             ] = VFS.Default.walk(fs, "/", include_dirs: true, strict: true) |> Enum.to_list()
+    end
+
+    test "a root that does not exist is its stat error" do
+      assert [{:error, %VFS.Error{kind: :enoent, path: "/does/not/exist"}}] =
+               VFS.Default.walk(VFS.Memory.new(), "/does/not/exist", strict: true)
+               |> Enum.to_list()
+    end
+
+    test "the error names the path walked, whatever path the backend put in it" do
+      # UnreadableDir answers stat("/locked") with :eacces.
+      assert [{:error, %VFS.Error{kind: :eacces, path: "/locked"}}] =
+               VFS.Default.walk(VFS.Test.UnreadableDir.new(), "/locked", strict: true)
+               |> Enum.to_list()
+    end
+
+    test "any value but false and nil is strict" do
+      fs = VFS.Test.UnreadableDir.new()
+
+      for strict <- [true, 1, "false", :yes] do
+        assert Enum.any?(VFS.Default.walk(fs, "/", strict: strict), &match?({:error, _}, &1))
+      end
+
+      for strict <- [false, nil] do
+        refute Enum.any?(VFS.Default.walk(fs, "/", strict: strict), &match?({:error, _}, &1))
+      end
+    end
+
+    test "a directory :max_depth keeps the walk out of is not read, so not reported" do
+      fs = VFS.Test.UnreadableDir.new()
+
+      assert [{"/ok", _}] = VFS.Default.walk(fs, "/", max_depth: 1, strict: true) |> Enum.to_list()
+      assert [] = VFS.Default.walk(fs, "/borked", max_depth: 0, strict: true) |> Enum.to_list()
+    end
+
+    test "stays lazy: an error element does not force the rest of the walk" do
+      fs = VFS.Test.DeniedDir.new(VFS.Test.InfiniteTree.new(), ["/"])
+
+      assert [{:error, %VFS.Error{path: "/"}}] =
+               VFS.Default.walk(fs, "/", strict: true) |> Enum.take(5)
+
+      assert 5 ==
+               VFS.Test.InfiniteTree.new()
+               |> VFS.Default.walk("/", strict: true)
+               |> Enum.take(5)
+               |> length()
+    end
   end
 end

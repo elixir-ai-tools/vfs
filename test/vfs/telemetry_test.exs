@@ -110,6 +110,34 @@ defmodule VFS.TelemetryTest do
                      %{error: %VFS.Error{kind: :enoent}}}
   end
 
+  test "a strict walk counts entries, not the errors it reports" do
+    fs = VFS.Test.DeniedDir.new(VFS.Memory.new(%{"/a" => "1", "/d/b" => "2"}), ["/d"])
+    assert [{"/a", _}, {:error, _}] = fs |> VFS.walk("/", strict: true) |> Enum.to_list()
+
+    assert_received {:telemetry, [:vfs, :walk, :start], _,
+                     %{root: "/", impl: VFS.Test.DeniedDir, opts: [strict: true]}}
+
+    assert_received {:telemetry, [:vfs, :walk, :stop], %{duration: _, entries: 1}, _}
+  end
+
+  test "contents and diff put a strict walk's error in :stop metadata, counts zero" do
+    mem = VFS.Memory.new(%{"/a" => "1", "/d/b" => "2"})
+    fs = VFS.Test.DeniedDir.new(mem, ["/d"])
+
+    {:error, %VFS.Error{kind: :eacces}} = VFS.contents(fs)
+
+    assert_received {:telemetry, [:vfs, :contents, :stop], %{duration: _, files: 0, bytes: 0},
+                     %{error: %VFS.Error{kind: :eacces, path: "/d"}}}
+
+    {:error, %VFS.Error{kind: :eacces}} = VFS.diff(mem, fs)
+
+    assert_received {:telemetry, [:vfs, :diff, :stop],
+                     %{duration: _, added: 0, changed: 0, removed: 0, bytes: 0},
+                     %{error: %VFS.Error{kind: :eacces, path: "/d"}}}
+
+    refute_received {:telemetry, [:vfs, :walk, _], _, _}
+  end
+
   test "contents emits :start then :stop with files and bytes, and no other helper's events" do
     fs = VFS.new() |> VFS.mount("/", VFS.Memory.new(%{"/a" => "1", "/b/c" => "22"}))
     {:ok, _, _} = VFS.contents(fs, max_files: 10)

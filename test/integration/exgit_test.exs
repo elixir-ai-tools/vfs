@@ -120,6 +120,19 @@ defmodule VFS.Integration.ExgitTest do
            ]
   end
 
+  test "the native walk honours strict: true", %{repo: repo} do
+    fs = VFS.new() |> VFS.mount("/repo", ExgitMount.new(repo))
+
+    assert fs |> VFS.walk("/repo", strict: true) |> Enum.sort() ==
+             fs |> VFS.walk("/repo") |> Enum.sort()
+
+    assert [{:error, %VFS.Error{kind: :enoent, path: "/repo/nope", mount: "/repo"}}] =
+             fs |> VFS.walk("/repo/nope", strict: true) |> Enum.to_list()
+
+    assert [] == fs |> VFS.walk("/repo/nope") |> Enum.to_list()
+    assert {:ok, %{"/repo/src.txt" => _}, _} = VFS.contents(fs)
+  end
+
   test "rooted walk only yields entries under the root", %{repo: repo} do
     fs = VFS.new() |> VFS.mount("/repo", ExgitMount.new(repo))
 

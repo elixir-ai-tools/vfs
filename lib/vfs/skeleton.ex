@@ -7,7 +7,8 @@ defmodule VFS.Skeleton do
 
     * `walk/3`        — composed via `VFS.Default.walk/3`. Override for
                         native pushdown (e.g. exgit walking tree objects
-                        directly).
+                        directly). A native `walk/3` must honour
+                        `strict: true` — see `VFS.Mountable.walk/3`.
     * `materialize/2` — no-op; override for lazy backends.
 
   Both are `defoverridable`, so backends shadow with native impls.

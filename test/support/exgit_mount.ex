@@ -128,7 +128,17 @@ defimpl VFS.Mountable, for: VFS.Test.ExgitMount do
     end
   end
 
-  def walk(%ExgitMount{repo: repo, ref: ref}, root, _opts) do
+  # A native walk has to honour `strict: true` itself. Tree objects are
+  # listed in one pass with no per-directory `readdir`, so the root is
+  # the only thing this walk can fail to find without raising.
+  def walk(%ExgitMount{} = mount, root, opts) do
+    case VFS.Default.strict?(opts) and VFS.Mountable.stat(mount, root) do
+      {:error, %Error{} = err} -> [{:error, err}]
+      _lenient_or_found -> walk_blobs(mount, root)
+    end
+  end
+
+  defp walk_blobs(%ExgitMount{repo: repo, ref: ref}, root) do
     p = strip_leading(VFS.Path.normalize(root))
 
     repo
