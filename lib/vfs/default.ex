@@ -42,7 +42,8 @@ defmodule VFS.Default do
   With `strict: true` each of those is yielded as
   `{:error, %VFS.Error{}}`, in the place the skipped entries would have
   taken, and the walk still continues. The error is the backend's, with
-  `:path` set to the path that could not be listed or stat'ed. A
+  `:path` set to the path that could not be listed or stat'ed (a reason
+  that is not a `%VFS.Error{}` is reported as `:eio` at that path). A
   directory that `:max_depth` keeps the walk out of is never read, so it
   is never reported. Any value other than `false` and `nil` is strict.
 
@@ -131,13 +132,28 @@ defmodule VFS.Default do
     end
   end
 
-  # The walker's own path replaces whatever the backend put in the
-  # error: it is the path the caller can act on.
-  defp skipped(%VFS.Error{} = err, path, %{strict: true}) do
-    [{:error, VFS.Error.put_path(err, path)}]
-  end
-
   defp skipped(_reason, _path, %{strict: false}), do: []
+  defp skipped(reason, path, %{strict: true}), do: [{:error, __walk_error__(reason, path)}]
+
+  # The error a strict walk yields for `path`, from what `stat/2` or
+  # `readdir/2` returned. The walker's own path replaces whatever the
+  # backend put in the error: it is the path the caller can act on.
+  #
+  # A reason that is not a `%VFS.Error{}` breaks the protocol's
+  # contract. The lenient walk has always skipped it; the strict one
+  # must not turn it into a crash of a different class, so it is `:eio`.
+  # The reason itself is not printed: it is a backend's term, and error
+  # messages reach end users.
+  @doc false
+  @spec __walk_error__(term, VFS.Mountable.path()) :: VFS.Error.t()
+  def __walk_error__(%VFS.Error{} = err, path), do: VFS.Error.put_path(err, path)
+
+  def __walk_error__(_not_an_error_struct, path) do
+    VFS.Error.new(:eio,
+      path: path,
+      message: ":eio at #{path}: the backend returned an error that is not a %VFS.Error{}"
+    )
+  end
 
   @doc """
   Default `append_file/3` — add `content` to the end of the file at

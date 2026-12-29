@@ -154,7 +154,9 @@ defprotocol VFS.Mountable do
   but `false` and `nil`) the walk yields `{:error, %VFS.Error{}}` in
   their place, with `:path` naming the directory or entry, and carries
   on; it never raises for them. Every other element is what the lenient
-  walk yields.
+  walk yields. Consumers match `{:error, %VFS.Error{}}` first: a loose
+  `{path, _}` pattern takes `:error` for a path, and a comprehension
+  over `{path, %VFS.Stat{}}` drops the errors silently.
 
   **An impl with its own `walk/3` must honour `:strict`**: yield an
   error element for anything under `root` it cannot list, `root` itself

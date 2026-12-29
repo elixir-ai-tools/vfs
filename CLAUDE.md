@@ -33,7 +33,11 @@ By default `walk/3` skips a directory whose `readdir/2` fails and an entry whose
 
 - `VFS.contents/2` and `VFS.diff/3` walk strictly by default: an unlistable directory fails the call. `strict: false` is the opt-out.
 - A backend with its own `walk/3` **must honour `:strict`** (read it with `VFS.Default.strict?/1`). One that ignores it is silently lenient; the conformance suite is what catches it, not anything at run time (pinned as a known limitation in `contracts_test.exs`).
-- The mount-table defimpl passes `opts` through untouched to every mount, nested tables included. An error at a path another mount covers is dropped, like the entries there.
+- The mount-table defimpl walks every mount with `strict: true` prepended to `opts`, whatever the caller asked, and drops the errors itself for a lenient caller. It needs them: at a synthetic directory a backend's failed `stat/2` is not the walk's answer (the table's `stat/2` says "directory" regardless), so the table asks the backend's `readdir/2` there, exactly as `VFS.readdir/2` does, and walks what it lists. An error at a path another mount covers is dropped, like the entries there. The invariant, pinned as a property: every error a walk through a table yields is the error `VFS.stat/2` or `VFS.readdir/2` returns for that path.
+- A healthy table costs no backend call a bare walk of each mount would not make (pinned with a spy); the extra `readdir/2` happens only where a backend's walk already failed at a synthetic directory.
+- A table with no mounts is an empty walk from its root, strict or not, wherever it is mounted, although `stat/2` of that root is `:enoent`.
+- A `stat`/`readdir` reason that is not a `%VFS.Error{}` becomes `:eio` at that path in a strict walk; the reason is never printed.
+- "Complete" means with respect to what the backends' `stat/2`/`readdir/2` report. A file no listing leads to is a `@tag :known_limitation` test.
 
 ## Path contract
 

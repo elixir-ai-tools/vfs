@@ -43,10 +43,37 @@ defmodule VFS.DefaultTest do
     end
 
     test "the error names the path walked, whatever path the backend put in it" do
-      # UnreadableDir answers stat("/locked") with :eacces.
-      assert [{:error, %VFS.Error{kind: :eacces, path: "/locked"}}] =
-               VFS.Default.walk(VFS.Test.UnreadableDir.new(), "/locked", strict: true)
+      elsewhere = {:error, VFS.Error.new(:eacces, path: "/elsewhere")}
+      mem = VFS.Memory.new(%{"/a" => "1", "/d/k" => "2"})
+
+      assert [{:error, %VFS.Error{kind: :eacces, path: "/a", message: ":eacces at /a"}}] =
+               VFS.Test.Scripted.new(mem, stat: %{"/a" => elsewhere})
+               |> VFS.Default.walk("/a", strict: true)
                |> Enum.to_list()
+
+      assert [{:error, %VFS.Error{kind: :eacces, path: "/d"}}] =
+               VFS.Test.Scripted.new(mem, readdir: %{"/d" => elsewhere})
+               |> VFS.Default.walk("/d", strict: true)
+               |> Enum.to_list()
+    end
+
+    test "a reason that is not a %VFS.Error{} is :eio at the path walked, lenient it is skipped" do
+      mem = VFS.Memory.new(%{"/a" => "1", "/d/k" => "2"})
+
+      bad =
+        VFS.Test.Scripted.new(mem,
+          stat: %{"/a" => {:error, :enoent}},
+          readdir: %{"/d" => {:error, "secret"}}
+        )
+
+      assert [
+               {:error, %VFS.Error{kind: :eio, path: "/a"} = stat_err},
+               {:error, %VFS.Error{kind: :eio, path: "/d"} = readdir_err}
+             ] = bad |> VFS.Default.walk("/", strict: true) |> Enum.to_list()
+
+      refute Exception.message(stat_err) =~ "enoent"
+      refute Exception.message(readdir_err) =~ "secret"
+      assert [] == bad |> VFS.Default.walk("/", []) |> Enum.to_list()
     end
 
     test "any value but false and nil is strict" do
@@ -58,6 +85,21 @@ defmodule VFS.DefaultTest do
 
       for strict <- [false, nil] do
         refute Enum.any?(VFS.Default.walk(fs, "/", strict: strict), &match?({:error, _}, &1))
+      end
+    end
+
+    test "given twice, the first :strict counts, here and through a mount table" do
+      bare = VFS.Test.UnreadableDir.new()
+
+      for fs <- [bare, VFS.mount(VFS.new(), "/m", bare)],
+          walk <- [&VFS.walk/3, &VFS.Mountable.walk/3] do
+        assert Enum.any?(walk.(fs, "/", strict: true, strict: false), &match?({:error, _}, &1))
+        refute Enum.any?(walk.(fs, "/", strict: false, strict: true), &match?({:error, _}, &1))
+      end
+
+      for opts <- [[strict: true, strict: false], [strict: false, strict: true]] do
+        assert {:error, %VFS.Error{kind: :einval, path: nil}} = VFS.contents(bare, opts)
+        assert {:error, %VFS.Error{kind: :einval, path: nil}} = VFS.diff(bare, bare, opts)
       end
     end
 
