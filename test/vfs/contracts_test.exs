@@ -583,6 +583,73 @@ defmodule VFS.ContractsTest do
   end
 
   # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: every op agrees about what a path is — including the
+  # synthetic directories a mount table implies
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # A path that exists only because a deeper mount sits under it
+  # (`/x` with a mount at `/x/y`) is a directory: `stat`, `exists?` and
+  # `readdir` have always said so. The contract is that *every* op
+  # agrees with `stat`: a directory cannot be read or overwritten as a
+  # file, cannot be removed without `:recursive`, and `mkdir` on it is
+  # `:eexist`. And no sequence of ops may produce a path that is a
+  # regular file and, at the same time, an ancestor of a readable path.
+  #
+  # The bug this pins: `write_file(fs, "/x", _)` succeeded on a
+  # synthetic directory, leaving `/x` a regular file while `/x/y/k`
+  # still read — and `read_file(fs, "/x")` said `:enoent` for a path
+  # `stat` called a directory.
+  describe "op agreement: stat's answer binds every other op" do
+    test "the reported shape: write_file onto a synthetic directory is :eisdir" do
+      fs =
+        VFS.new()
+        |> VFS.mount("/", VFS.Memory.new(%{"/a" => "A"}))
+        |> VFS.mount("/x/y", VFS.Memory.new(%{"/k" => "K"}))
+
+      assert {:ok, %VFS.Stat{type: :directory}, _} = VFS.stat(fs, "/x")
+      assert {:error, %VFS.Error{kind: :eisdir}} = VFS.write_file(fs, "/x", "boom")
+      assert {:error, %VFS.Error{kind: :eisdir}} = VFS.read_file(fs, "/x")
+    end
+
+    property "a path stat calls a directory is a directory to every op" do
+      check all spec <- colliding_mount_table_spec(), max_runs: 200 do
+        fs = build_mount_table(spec)
+        walked = walked_files(fs)
+
+        for path <- candidate_paths(spec) do
+          assert_ops_agree(fs, path, walked, spec)
+        end
+      end
+    end
+
+    property "no op sequence makes a path both a regular file and an ancestor of a readable path" do
+      check all spec <- colliding_mount_table_spec(),
+                ops <- list_of(namespace_op(candidate_paths(spec)), max_length: 8),
+                max_runs: 200 do
+        fs = build_mount_table(spec)
+        assert_namespace_is_a_tree(fs, spec, [])
+
+        Enum.reduce(ops, {fs, []}, fn op, {fs, done} ->
+          fs2 =
+            case apply_namespace_op(fs, op) do
+              {:ok, %VFS{} = fs2} -> fs2
+              {:error, %VFS.Error{}} -> fs
+            end
+
+          done = [op | done]
+          assert_namespace_is_a_tree(fs2, spec, done)
+
+          for path <- candidate_paths(spec) do
+            assert_ops_agree(fs2, path, walked_files(fs2), {spec, Enum.reverse(done)})
+          end
+
+          {fs2, done}
+        end)
+      end
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
   # CONTRACT: adversarial inputs to public API don't crash; either
   # succeed deterministically or fail deterministically with :einval
   # (or ArgumentError for constructors).
@@ -774,6 +841,139 @@ defmodule VFS.ContractsTest do
     case VFS.Path.dirname(path) do
       "/" -> []
       parent -> [parent | ancestors_of(parent)]
+    end
+  end
+
+  # ── op-agreement helpers ──
+
+  # Mountpoints and seed paths chosen to collide: seed files land on
+  # paths that deeper mounts turn into synthetic directories (`/x` as a
+  # file in the root backend under a mount at `/x/y`), sibling names
+  # share a string prefix without being path-prefixes (`/xy` vs `/x`),
+  # and tables with and without a root mount both occur.
+  defp colliding_mount_table_spec do
+    list_of(
+      tuple({
+        member_of(["/", "/a", "/a/sub", "/x/y", "/x/y/z", "/xy/z"]),
+        colliding_seed()
+      }),
+      min_length: 1,
+      max_length: 4
+    )
+    |> map(&Enum.uniq_by(&1, fn {mp, _} -> mp end))
+  end
+
+  defp colliding_seed do
+    list_of(
+      tuple({
+        member_of(["/a", "/x", "/x/y", "/x/f", "/xy", "/sub", "/y", "/y/k", "/z/k", "/p"]),
+        binary(max_length: 4)
+      }),
+      max_length: 4
+    )
+    |> map(&Enum.uniq_by(&1, fn {p, _} -> p end))
+    |> map(&Map.new/1)
+    |> map(&drop_conflicts/1)
+  end
+
+  # Every path the table could have an opinion about: mountpoints, every
+  # seeded file in the user's namespace, all their ancestors, the root,
+  # and one name that exists nowhere.
+  defp candidate_paths(spec) do
+    seeded =
+      for {mp, seed} <- spec, sub <- ["/" | Map.keys(seed)] do
+        VFS.Path.normalize(mp <> sub)
+      end
+
+    (["/", "/nope"] ++ seeded ++ Enum.flat_map(seeded, &ancestors_of/1))
+    |> Enum.uniq()
+    |> Enum.sort()
+  end
+
+  defp namespace_op(paths) do
+    one_of([
+      tuple({constant(:write_file), member_of(paths), constant([])}),
+      tuple({constant(:mkdir), member_of(paths), member_of([[], [parents: true]])}),
+      tuple({constant(:rm), member_of(paths), member_of([[], [recursive: true]])})
+    ])
+  end
+
+  defp apply_namespace_op(fs, {:write_file, path, _opts}), do: VFS.write_file(fs, path, "w")
+  defp apply_namespace_op(fs, {:mkdir, path, opts}), do: VFS.mkdir(fs, path, opts)
+  defp apply_namespace_op(fs, {:rm, path, opts}), do: VFS.rm(fs, path, opts)
+
+  defp walked_files(fs) do
+    fs |> VFS.walk("/") |> Enum.map(&elem(&1, 0)) |> MapSet.new()
+  end
+
+  defp kind_of({:error, %VFS.Error{kind: kind}}), do: kind
+  defp kind_of(ok) when elem(ok, 0) == :ok, do: :ok
+
+  defp assert_ops_agree(fs, path, walked, context) do
+    observed = %{
+      exists?: fs |> VFS.exists?(path) |> elem(0),
+      readdir: kind_of(VFS.readdir(fs, path)),
+      stream_read: kind_of(VFS.stream_read(fs, path)),
+      read_file: kind_of(VFS.read_file(fs, path)),
+      walked?: MapSet.member?(walked, path)
+    }
+
+    {type, expected} =
+      case VFS.stat(fs, path) do
+        {:ok, %VFS.Stat{type: :directory}, _} ->
+          {:directory,
+           %{exists?: true, readdir: :ok, stream_read: :eisdir, read_file: :eisdir, walked?: false}}
+
+        {:ok, %VFS.Stat{type: :regular}, _} ->
+          {:regular,
+           %{exists?: true, readdir: :enotdir, stream_read: :ok, read_file: :ok, walked?: true}}
+
+        {:error, %VFS.Error{kind: :enoent}} ->
+          {:enoent,
+           %{
+             exists?: false,
+             readdir: :enoent,
+             stream_read: :enoent,
+             read_file: :enoent,
+             walked?: false
+           }}
+      end
+
+    assert observed == expected, """
+    stat(#{inspect(path)}) says #{inspect(type)} but the other ops disagree.
+    expected: #{inspect(expected)}
+    observed: #{inspect(observed)}
+    context: #{inspect(context, pretty: true)}
+    """
+
+    # Mutations must refuse a directory the same way a backend would.
+    if type == :directory do
+      mutations = %{
+        write_file: kind_of(VFS.write_file(fs, path, "boom")),
+        mkdir: kind_of(VFS.mkdir(fs, path)),
+        mkdir_p: kind_of(VFS.mkdir(fs, path, parents: true)),
+        rm: kind_of(VFS.rm(fs, path))
+      }
+
+      assert mutations == %{write_file: :eisdir, mkdir: :eexist, mkdir_p: :ok, rm: :eisdir},
+             """
+             #{inspect(path)} is a directory, but mutations treated it otherwise:
+             #{inspect(mutations)}
+             context: #{inspect(context, pretty: true)}
+             """
+    end
+  end
+
+  # The namespace is a tree: every ancestor of a readable file is a
+  # directory, so no path is a file and a directory at once.
+  defp assert_namespace_is_a_tree(fs, spec, ops) do
+    for file <- walked_files(fs), ancestor <- ["/" | ancestors_of(file)] do
+      assert {:ok, %VFS.Stat{type: :directory}, _} = VFS.stat(fs, ancestor),
+             """
+             #{inspect(file)} is readable, but its ancestor #{inspect(ancestor)} is not a directory.
+             mount table: #{inspect(spec, pretty: true)}
+             ops so far:  #{inspect(Enum.reverse(ops), pretty: true)}
+             """
     end
   end
 

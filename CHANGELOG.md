@@ -10,6 +10,46 @@ will always be flagged here.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Mount-table ops disagreed about synthetic directories.** A path that
+  exists only because a mount sits below it (`/x` with a mount at
+  `/x/y`) was a directory to `stat/2`, `exists?/2` and `readdir/2`, but
+  the other ops routed it to the outer backend as if nothing were
+  mounted below. `write_file(fs, "/x", _)` succeeded and left `/x` a
+  regular file with `/x/y/k` still readable beneath it; `read_file(fs,
+  "/x")` said `:enoent` for a path `stat` called a directory. Every op
+  now agrees (property-tested in `test/vfs/contracts_test.exs`, written
+  first, RED → GREEN):
+
+  - `stream_read` / `read_file` and `write_file` → `:eisdir`.
+  - `mkdir` → `:eexist`; with `parents: true` a success no-op.
+  - `rm` → `:eisdir`; with `recursive: true` → `:exdev`, removing
+    nothing. A removal never crosses a mount boundary: the mounts
+    cannot be removed by `rm/3`, and the tree spans several backends.
+  - A backend *file* at a path with a mount below it is shadowed, like
+    any other path a mount covers: `stat` reports the directory,
+    `readdir` lists the mount names, `walk` no longer emits the file.
+  - A synthetic directory counts as an existing parent, so a plain
+    `mkdir(fs, "/x/new")` succeeds instead of returning `:enoent`.
+
+  **Behaviour changes for callers** (all on paths that have a mount
+  below them; single-backend use and paths inside a mount are
+  unaffected):
+
+  - `write_file` that used to succeed now returns `:eisdir`.
+  - `mkdir` that used to succeed (creating a redundant directory in the
+    outer backend) now returns `:eexist`; `mkdir(parents: true)` that
+    used to return `:enoent` on a table with no root mount now succeeds.
+  - `rm(recursive: true)` that used to succeed — emptying the outer
+    backend's part of the tree and leaving the mounts — now returns
+    `:exdev` and removes nothing.
+  - `read_file` / `stream_read` / `rm` return `:eisdir` where they
+    returned `:enoent`.
+  - `stat` reports `:directory`, and `walk` omits the entry, where the
+    outer backend holds a file at such a path (previously `:regular`
+    and listed).
+
 ## [0.1.0] - 2026-06-12
 
 First public release.
