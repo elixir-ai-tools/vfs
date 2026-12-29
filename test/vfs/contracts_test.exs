@@ -886,6 +886,304 @@ defmodule VFS.ContractsTest do
     end
   end
 
+  # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: VFS.Memory's directory index always equals a full scan
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # `VFS.Memory` documents that `children` is derived from `tree` and
+  # `dirs`. A stale index is a silent wrong answer from `exists?`, `stat`
+  # or `readdir`, so the index is compared with a from-scratch scan after
+  # every step of a random history, not only at the end. See issue #4.
+  describe "VFS.Memory: directory index = full scan" do
+    @index_paths for a <- ~w(a b c), b <- ["", "/x", "/y", "/x/1", "/x/2/3"], do: "/" <> a <> b
+
+    property "after every write/rm/mkdir the index equals a scan of tree and dirs" do
+      check all seed <- index_seed(),
+                ops <- list_of(index_op(), min_length: 1, max_length: 60),
+                max_runs: 200 do
+        Enum.reduce(ops, VFS.Memory.new(seed), fn op, mem ->
+          mem =
+            case apply_index_op(mem, op) do
+              {:ok, mem} -> mem
+              {:error, %VFS.Error{}} -> mem
+            end
+
+          assert mem.children == scan_index(mem),
+                 "index diverged from a full scan after #{inspect(op)}"
+
+          mem
+        end)
+      end
+    end
+
+    property "a struct built by hand, without an index, behaves like one built by new/1" do
+      check all seed <- index_seed(),
+                dirs <- list_of(member_of(@index_paths), max_length: 4),
+                max_runs: 100 do
+        built =
+          Enum.reduce(dirs, VFS.Memory.new(seed), fn dir, mem ->
+            case VFS.Mountable.mkdir(mem, dir, parents: true) do
+              {:ok, mem} -> mem
+              {:error, %VFS.Error{}} -> mem
+            end
+          end)
+
+        by_hand = %VFS.Memory{tree: built.tree, dirs: built.dirs, mtimes: built.mtimes}
+
+        for path <- ["/" | @index_paths] do
+          assert observe(by_hand, path) == observe(built, path)
+          assert walked(by_hand, path) == walked(built, path)
+        end
+
+        assert walked(VFS.mount(VFS.new(), "/m", by_hand), "/") ==
+                 walked(VFS.mount(VFS.new(), "/m", built), "/")
+
+        # The index is built on the first op and threaded back, reads included.
+        {_, threaded} = VFS.Mountable.exists?(by_hand, "/")
+        assert threaded.children == scan_index(built)
+      end
+    end
+
+    # Reductions, not wall-clock: deterministic per process, so this
+    # cannot flake under a loaded CI runner. Linear work gives a ratio
+    # near 4 when N quadruples; the old key scan gave about 16.
+    test "writing N files costs work roughly linear in N" do
+      small = reductions(fn -> write_files(VFS.Memory.new(), 1_000) end)
+      large = reductions(fn -> write_files(VFS.Memory.new(), 4_000) end)
+
+      assert large < small * 8,
+             "writing 4x the files cost #{Float.round(large / small, 1)}x the work"
+    end
+
+    test "new/1 costs work roughly linear in the seed size" do
+      small_seed = file_seed(1_000)
+      large_seed = file_seed(4_000)
+      small = reductions(fn -> VFS.Memory.new(small_seed) end)
+      large = reductions(fn -> VFS.Memory.new(large_seed) end)
+
+      assert large < small * 8,
+             "a 4x seed cost #{Float.round(large / small, 1)}x the work"
+    end
+
+    test "a miss costs the same however many files exist" do
+      small_mem = VFS.Memory.new(file_seed(1_000))
+      large_mem = VFS.Memory.new(file_seed(8_000))
+
+      miss = fn mem ->
+        reductions(fn ->
+          {false, _} = VFS.Mountable.exists?(mem, "/d3/missing")
+          {:error, %VFS.Error{kind: :enoent}} = VFS.Mountable.stream_read(mem, "/nope/missing", [])
+        end)
+      end
+
+      assert miss.(large_mem) < miss.(small_mem) * 2
+    end
+
+    # `VFS.Default.walk/3` does not thread the impl between steps, so a
+    # hand-built struct must be indexed once for the whole walk, not once
+    # per `stat`/`readdir`. One index build is linear, so the hand-built
+    # walk may cost a small multiple of the indexed one; re-indexing per
+    # step cost about 1,000x at this size.
+    test "walk over a hand-built struct costs about the same as over one from new/1" do
+      built = VFS.Memory.new(file_seed(2_000))
+      by_hand = %VFS.Memory{tree: built.tree, mtimes: built.mtimes}
+      count = fn fs -> reductions(fn -> fs |> VFS.Mountable.walk("/", []) |> Enum.count() end) end
+
+      assert count.(by_hand) < count.(built) * 3
+
+      mounted = &VFS.mount(VFS.new(), "/m", &1)
+      assert count.(mounted.(by_hand)) < count.(mounted.(built)) * 3
+    end
+
+    # A `%VFS.Memory{}` created by 0.1.0 (persisted with
+    # `:erlang.term_to_binary/1`, or held across a hot code upgrade) has no
+    # `:children` key at all. Every op must treat it like an unindexed
+    # struct, and hand back one that has the key.
+    test "a struct with no :children key (a 0.1.0 value) works with every op" do
+      built = VFS.Memory.new(%{"/a/b" => "x", "/a/c/d" => "y"})
+      old = Map.delete(built, :children)
+      refute is_map_key(old, :children)
+
+      assert {true, mem} = VFS.Mountable.exists?(old, "/a")
+      assert mem == built
+      assert {:ok, %VFS.Stat{type: :directory}, ^built} = VFS.Mountable.stat(old, "/a")
+      assert {:ok, ["b", "c"], ^built} = VFS.Mountable.readdir(old, "/a")
+
+      assert {:ok, stream, ^built} = VFS.Mountable.stream_read(old, "/a/b", [])
+      assert IO.iodata_to_binary(Enum.to_list(stream)) == "x"
+
+      assert walked(old, "/") == walked(built, "/")
+
+      assert walked(VFS.mount(VFS.new(), "/m", old), "/") ==
+               walked(VFS.mount(VFS.new(), "/m", built), "/")
+
+      assert {:ok, written} = VFS.Mountable.write_file(old, "/a/e", "z", [])
+      assert written.children == scan_index(written)
+      assert {:ok, ["b", "c", "e"], _} = VFS.Mountable.readdir(written, "/a")
+
+      assert {:ok, made} = VFS.Mountable.mkdir(old, "/a/new", [])
+      assert made.children == scan_index(made)
+
+      assert {:ok, removed} = VFS.Mountable.rm(old, "/a/b", [])
+      assert removed.children == scan_index(removed)
+      assert {:ok, emptied} = VFS.Mountable.rm(old, "/a", recursive: true)
+      assert emptied.children == %{}
+
+      assert {:error, %VFS.Error{kind: :enoent}} = VFS.Mountable.stat(old, "/nope")
+    end
+
+    property "any non-map :children is rebuilt like nil" do
+      check all junk <- non_binary_term(), not is_map(junk), max_runs: 25 do
+        built = VFS.Memory.new(%{"/a/b" => "x"})
+        assert {true, ^built} = VFS.Mountable.exists?(%{built | children: junk}, "/a")
+      end
+    end
+
+    # A hand-built struct whose keys are not normalized absolute paths is
+    # a state `new/1` rejects, and what the ops return for it is undefined.
+    # But they must return: a trailing-slash or relative key used to put an
+    # empty name into the index, which the default walk joined back onto
+    # the same directory and followed forever. Only termination and
+    # no-raise are asserted here.
+    property "every op terminates and does not raise on a hand-built struct with arbitrary keys" do
+      check all tree_keys <- list_of(hostile_key(), max_length: 5),
+                dir_keys <- list_of(hostile_key(), max_length: 3),
+                max_runs: 150,
+                max_shrinking_steps: 5 do
+        by_hand = %VFS.Memory{tree: Map.new(tree_keys, &{&1, "x"}), dirs: MapSet.new(dir_keys)}
+        probes = ["/", "/a", "/a/b", "/b" | for("/" <> _ = key <- tree_keys ++ dir_keys, do: key)]
+
+        task =
+          Task.async(fn ->
+            for fs <- [by_hand, VFS.mount(VFS.new(), "/m", by_hand)], path <- probes do
+              {_, _} = VFS.Mountable.exists?(fs, path)
+              _ = VFS.Mountable.stat(fs, path)
+              _ = VFS.Mountable.readdir(fs, path)
+              _ = VFS.Mountable.stream_read(fs, path, [])
+              _ = VFS.Mountable.write_file(fs, path <> "/new", "y", [])
+              _ = VFS.Mountable.mkdir(fs, path <> "/dir", parents: true)
+              _ = VFS.Mountable.rm(fs, path, recursive: true)
+              fs |> VFS.Mountable.walk(path, include_dirs: true) |> Enum.count()
+            end
+          end)
+
+        result = Task.yield(task, 5_000) || Task.shutdown(task, :brutal_kill)
+
+        assert {:ok, counts} = result,
+               "an op hung or raised on keys #{inspect(tree_keys)} / #{inspect(dir_keys)}"
+
+        assert Enum.all?(counts, &is_integer/1)
+      end
+    end
+
+    test "readdir lists files, explicit dirs and implicit dirs once each, sorted" do
+      mem = VFS.Memory.new(%{"/d/b" => "", "/d/sub/f" => "", "/d/a" => ""})
+      {:ok, mem} = VFS.Mountable.mkdir(mem, "/d/empty", [])
+      {:ok, mem} = VFS.Mountable.mkdir(mem, "/d/sub", parents: true)
+
+      assert {:ok, ["a", "b", "empty", "sub"], _} = VFS.Mountable.readdir(mem, "/d")
+      assert {:ok, [], _} = VFS.Mountable.readdir(mem, "/d/empty")
+    end
+
+    test "removing the last child drops implicit parents but keeps explicit ones" do
+      {:ok, mem} = VFS.Mountable.mkdir(VFS.Memory.new(), "/keep", [])
+      {:ok, mem} = VFS.Mountable.write_file(mem, "/keep/gone/deep/f", "x", [])
+      {:ok, mem} = VFS.Mountable.rm(mem, "/keep/gone/deep/f", [])
+
+      assert {false, _} = VFS.Mountable.exists?(mem, "/keep/gone")
+      assert {:ok, [], _} = VFS.Mountable.readdir(mem, "/keep")
+      assert {:ok, ["keep"], _} = VFS.Mountable.readdir(mem, "/")
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: VFS.Memory's cost for one path does not grow with the
+  # square of its depth
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # Paths come from LLM tool calls and sandboxed scripts and nothing caps
+  # their length. Every index operation climbs a path's ancestors; taking
+  # each parent with `VFS.Path.dirname/1` (split and re-join the whole
+  # path) made one path of depth D cost O(D^2) work and store O(D^2)
+  # bytes of freshly copied ancestor keys.
+  describe "VFS.Memory: one deep path costs work linear in its depth" do
+    property "__split__/1 = {VFS.Path.dirname/1, VFS.Path.basename/1} on normalized paths" do
+      check all segments <-
+                  list_of(string(:printable, min_length: 1, max_length: 80), max_length: 12),
+                path = VFS.Path.normalize("/" <> Enum.join(segments, "/")),
+                max_runs: 500 do
+        assert VFS.Memory.__split__(path) == {VFS.Path.dirname(path), VFS.Path.basename(path)}
+      end
+    end
+
+    test "__split__/1 on the root, one segment, and multi-byte names" do
+      assert VFS.Memory.__split__("/") == {"/", ""}
+      assert VFS.Memory.__split__("/a") == {"/", "a"}
+      assert VFS.Memory.__split__("/日本/語") == {"/日本", "語"}
+    end
+
+    # Reductions, like the scaling tests above. Linear work gives a ratio
+    # near 4 when the depth quadruples; split-and-re-join gave about 16.
+    # What reductions do not see: every ancestor is a map key, and the VM
+    # hashes a key's bytes without charging reductions for them. That
+    # O(depth x length) hashing remains (see the `VFS.Memory` moduledoc);
+    # these tests pin the work done in Elixir code, which was ~60x larger.
+    for {name, op} <- [
+          {"new/1", quote(do: fn path -> VFS.Memory.new(%{path => "x"}) end)},
+          {"write_file",
+           quote(do: fn path -> VFS.Mountable.write_file(VFS.Memory.new(), path, "x", []) end)},
+          {"mkdir parents: true",
+           quote(do: fn path -> VFS.Mountable.mkdir(VFS.Memory.new(), path, parents: true) end)}
+        ] do
+      test "#{name} on a path 4x as deep costs about 4x the work" do
+        op = unquote(op)
+        shallow = deep_path(250)
+        deep = deep_path(1_000)
+        small = reductions(fn -> op.(shallow) end)
+        large = reductions(fn -> op.(deep) end)
+
+        assert large < small * 8,
+               "a path 4x as deep cost #{Float.round(large / small, 1)}x the work"
+      end
+    end
+
+    test "rm on a path 4x as deep costs about 4x the work" do
+      [small, large] =
+        for depth <- [250, 1_000] do
+          path = deep_path(depth)
+          mem = VFS.Memory.new(%{path => "x"})
+
+          reductions(fn ->
+            {:ok, %VFS.Memory{children: children}} = VFS.Mountable.rm(mem, path, [])
+            assert children == %{}
+          end)
+        end
+
+      assert large < small * 8,
+             "a path 4x as deep cost #{Float.round(large / small, 1)}x the work"
+    end
+
+    # Ancestor keys must share the path's bytes, not copy them. The measure
+    # has to see sharing: `:erlang.external_size/1` counts every
+    # sub-binary in full (it reports quadratic bytes even when they are
+    # shared), and `:erts_debug.flat_size/1` counts no off-heap bytes at
+    # all (it reports linear even when they are copied). So: build the
+    # struct in a fresh process, collect garbage, and add the heap words
+    # the struct occupies (`:erts_debug.size/1`, which counts a shared
+    # subterm once) to the off-heap binaries the process still references
+    # (`Process.info(pid, :binary)`, one entry per distinct binary).
+    test "the struct for one deep path retains bytes linear in its depth" do
+      small = retained_bytes(fn -> VFS.Memory.new(%{deep_path(500) => "x"}) end)
+      large = retained_bytes(fn -> VFS.Memory.new(%{deep_path(2_000) => "x"}) end)
+
+      assert large < small * 8,
+             "a path 4x as deep retained #{Float.round(large / small, 1)}x the bytes"
+
+      {:ok, made} = VFS.Mountable.mkdir(VFS.Memory.new(), deep_path(500), parents: true)
+      assert retained_bytes(fn -> made end) < small * 8
+    end
+  end
+
   describe "adversarial inputs: VFS.Memory.new/1 never produces inconsistent state" do
     property "any seed accepted produces stat/readdir agreement on every accepted path" do
       check all paths <- list_of(member_of(["/a", "/b/c", "/d/e/f"]), min_length: 1, max_length: 5),
@@ -1829,6 +2127,131 @@ defmodule VFS.ContractsTest do
           do: b
 
     paths -- bad
+  end
+
+  # ── directory-index helpers ──
+
+  defp index_seed do
+    list_of(tuple({member_of(@index_paths), binary(max_length: 4)}), max_length: 6)
+    |> map(&Enum.uniq_by(&1, fn {p, _} -> p end))
+    |> map(&Map.new/1)
+    |> map(&drop_conflicts/1)
+  end
+
+  defp index_op do
+    one_of([
+      tuple({constant(:write), member_of(@index_paths)}),
+      tuple({constant(:rm), member_of(["/" | @index_paths]), boolean()}),
+      tuple({constant(:mkdir), member_of(@index_paths), boolean()})
+    ])
+  end
+
+  defp apply_index_op(mem, {:write, path}), do: VFS.Mountable.write_file(mem, path, "x", [])
+  defp apply_index_op(mem, {:rm, path, rec?}), do: VFS.Mountable.rm(mem, path, recursive: rec?)
+  defp apply_index_op(mem, {:mkdir, path, p?}), do: VFS.Mountable.mkdir(mem, path, parents: p?)
+
+  # The index a full scan would give: every file and explicit directory
+  # names itself in its parent, and so does each ancestor.
+  defp scan_index(%VFS.Memory{tree: tree, dirs: dirs}) do
+    for path <- Map.keys(tree) ++ MapSet.to_list(dirs),
+        {parent, name} <- parent_links(path),
+        reduce: %{} do
+      acc -> Map.update(acc, parent, %{name => []}, &Map.put(&1, name, []))
+    end
+  end
+
+  defp parent_links("/"), do: []
+
+  defp parent_links(path) do
+    parent = VFS.Path.dirname(path)
+    [{parent, VFS.Path.basename(path)} | parent_links(parent)]
+  end
+
+  defp observe(mem, path) do
+    {exists?, _} = VFS.Mountable.exists?(mem, path)
+
+    stat =
+      case VFS.Mountable.stat(mem, path) do
+        {:ok, stat, _} -> {:ok, stat}
+        {:error, %VFS.Error{kind: kind}} -> {:error, kind}
+      end
+
+    names =
+      case VFS.Mountable.readdir(mem, path) do
+        {:ok, names, _} -> {:ok, names}
+        {:error, %VFS.Error{kind: kind}} -> {:error, kind}
+      end
+
+    {exists?, stat, names}
+  end
+
+  defp hostile_key do
+    one_of([
+      member_of([
+        "",
+        "/",
+        "//",
+        "a",
+        "a/b",
+        "a/",
+        "/a/",
+        "/a//b",
+        "/a/./b",
+        "/a/../b",
+        "/a/b/",
+        "///"
+      ]),
+      member_of(["/a", "/a/b", "/b", "/a/b/c"]),
+      binary(max_length: 6),
+      map(binary(max_length: 6), &("/" <> &1))
+    ])
+  end
+
+  defp walked(fs, root) do
+    fs |> VFS.Mountable.walk(root, include_dirs: true) |> Enum.sort()
+  end
+
+  # Segments are 40 bytes so every ancestor is longer than the 64 bytes
+  # below which the VM stores a binary on the heap: a copied ancestor key
+  # is then its own off-heap binary and shows up in `retained_bytes/1`.
+  defp deep_path(depth), do: String.duplicate("/" <> String.duplicate("s", 39), depth) <> "/f"
+
+  defp retained_bytes(build) do
+    Task.await(
+      Task.async(fn ->
+        term = build.()
+        :erlang.garbage_collect()
+        {:binary, binaries} = Process.info(self(), :binary)
+        off_heap = binaries |> Enum.uniq_by(&elem(&1, 0)) |> Enum.map(&elem(&1, 1)) |> Enum.sum()
+        :erts_debug.size(term) * :erlang.system_info(:wordsize) + off_heap
+      end)
+    )
+  end
+
+  defp file_seed(n), do: Map.new(1..n, &{"/d#{rem(&1, 50)}/s#{rem(&1, 7)}/f#{&1}", "x"})
+
+  defp write_files(mem, n) do
+    Enum.reduce(file_seed(n), mem, fn {path, content}, mem ->
+      {:ok, mem} = VFS.Mountable.write_file(mem, path, content, [])
+      mem
+    end)
+  end
+
+  # The first call of a code path pays one-time costs (module loading,
+  # unconsolidated protocol dispatch) that dwarf a cheap op, so a test run
+  # on its own measured those instead of the work. Run `fun` once
+  # unmeasured, then take the least of three: one-time costs can only add.
+  defp reductions(fun) do
+    fun.()
+
+    Enum.min(
+      for _ <- 1..3 do
+        {:reductions, before} = Process.info(self(), :reductions)
+        fun.()
+        {:reductions, later} = Process.info(self(), :reductions)
+        later - before
+      end
+    )
   end
 
   # ── capabilities_at/2 routing: generators and an independent model ──
