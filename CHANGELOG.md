@@ -27,32 +27,6 @@ working unchanged.
     that owns this path accept writes?". Takes one capability or a list
     (all must be present; an empty list is `true`), and raises
     `ArgumentError` for anything else.
-  - **`VFS.contents/2`** — read every regular file into a map of absolute
-    path to contents, across mounts, over exactly the namespace `walk/3`
-    yields (shadowed paths left out; directories not listed). Returns
-    `{:ok, contents, impl}` with the read state threaded back.
-  - **`VFS.diff/3`** — say what changed from one filesystem value to
-    another: `{:ok, %{added: %{path => new}, changed: %{path => new},
-    removed: [sorted paths]}, {before, later}}`. Sizes from `stat` are
-    compared first; a file is read from both sides only when they match.
-  - Both take `:max_entries` / `:max_files` / `:max_bytes` (default
-    `:infinity`). `:max_entries` counts every entry the walk visits,
-    directories included, and is the bound that stops an unbounded
-    backend; `:max_files` counts regular files; `:max_bytes` counts bytes
-    read and is also passed down as a `:byte_range`, so a backend whose
-    `stat` under-reports is not read past the budget. A bound that is
-    passed, or a malformed option (bad value, unknown key, repeated key),
-    is `:einval`; an error reading any one file fails the whole call. No
-    partial results.
-  - Known limitation: both cover what `walk/3` can list. The default
-    walker skips a directory whose `readdir/2` fails, so its files are
-    absent from `contents/2`, and in a `diff/3` appear as removed or not
-    at all.
-  - Telemetry: `[:vfs, :contents, :start | :stop | :exception]` and
-    `[:vfs, :diff, :start | :stop | :exception]`, one span per call.
-
-  Both are helpers composed from `walk/3` and `stream_read/3`. The
-  `VFS.Mountable` protocol is unchanged.
 
 ## [0.1.0] - 2026-06-12
 
