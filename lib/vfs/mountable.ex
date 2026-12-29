@@ -4,8 +4,22 @@ defprotocol VFS.Mountable do
 
   Implementations are plain structs; the protocol dispatches on the struct
   type. Backend authors typically use `VFS.Skeleton` inside their `defimpl`
-  block to inherit defaults for `walk/3` and `materialize/2`, then override
-  whichever they want native impls for.
+  block to inherit defaults for `walk/3`, `materialize/2` and
+  `append_file/3`, then override whichever they want native impls for.
+
+  The protocol has eleven callbacks: `exists?/2`, `stat/2`, `readdir/2`,
+  `stream_read/3`, `walk/3`, `materialize/2`, `write_file/4`,
+  `append_file/3`, `mkdir/3`, `rm/3` and `capabilities/1`.
+
+  > #### Implementing the protocol without `VFS.Skeleton` {: .info}
+  >
+  > A `defimpl` that does not `use VFS.Skeleton` must define all eleven.
+  > `append_file/3` was added after 0.1.0: an implementation written
+  > against 0.1.0 compiles with a warning and raises
+  > `UndefinedFunctionError` when an append reaches it. One line brings
+  > it up to date:
+  >
+  >     def append_file(impl, path, content), do: VFS.Default.append_file(impl, path, content)
 
   ## Path contract
 
@@ -49,13 +63,11 @@ defprotocol VFS.Mountable do
   Capability flags reported by `capabilities/1`.
 
     * `:read`   — `stream_read/3`, `stat/2`, `readdir/2`, `walk/3` work.
-    * `:write`  — `write_file/4` and `rm/3` work on file paths. (Does NOT
+    * `:write`  — `write_file/4`, `append_file/3` and `rm/3` work on file
+                  paths. (Does NOT
                   imply `mkdir/3`; flat-keyed backends like S3 / postgres
                   support `:write` without `:mkdir`.)
     * `:mkdir`  — `mkdir/3` works (the backend models empty directories).
-    * `:append` — `write_file/4` honours `append: true`. Callers use
-                  `VFS.append_file/3`, which checks for this before it
-                  sends the option and otherwise reads and rewrites.
     * `:lazy`   — `materialize/2` does meaningful work (the backend has
                   a cache that can be pre-warmed).
     * `:native_walk`        — `walk/3` is implemented natively (faster than
@@ -66,7 +78,6 @@ defprotocol VFS.Mountable do
           :read
           | :write
           | :mkdir
-          | :append
           | :native_walk
           | :native_stream_read
           | :lazy
@@ -172,17 +183,38 @@ defprotocol VFS.Mountable do
 
   Success returns the updated impl. Read-only wrappers should return `:erofs`;
   backends that fundamentally cannot write should return `:enotsup`.
-
-  Options:
-
-    * `:append` — when `true`, add `content` to the end of the file
-      (creating it if missing) instead of replacing it. Only a backend
-      that lists the `:append` capability honours this; any other ignores
-      the option and replaces the file, which is why callers go through
-      `VFS.append_file/3` and never send it unchecked.
+  Options are reserved for future use.
   """
   @spec write_file(t, path, binary, keyword) :: {:ok, t} | {:error, VFS.Error.t()}
   def write_file(impl, path, content, opts)
+
+  @doc """
+  Add `content` to the end of the regular file at `path`, creating the
+  file if it is missing.
+
+  Everything but the content is as `write_file/4` on the same backend:
+  the same handling of missing parent directories, the same errors
+  (`:eisdir` for a directory, `:enotdir` beneath a file, `:erofs` or
+  `:enotsup` on a backend that does not write), the same updated impl on
+  success. Appending an empty binary to a missing file creates it empty.
+
+  It is a callback, and not a `write_file/4` option, because a backend
+  ignores options it does not know: an append sent as an option to a
+  backend that did not implement it would replace the file. It takes no
+  options of its own for the same reason: there is none to honour, and
+  one added later could not be relied on.
+
+  `VFS.Skeleton` supplies a default, `VFS.Default.append_file/3`: read
+  the file with the impl's own `stream_read/3`, then write old and new
+  content together with its own `write_file/4`. That default costs the
+  size of the file on every append and, on a backend whose data lives
+  outside its struct, is not atomic (another writer's change between the
+  read and the write is lost). Implement this natively where the store
+  can append (`VFS.Memory` does; an object store with an append call or
+  a database with `content || $1` would).
+  """
+  @spec append_file(t, path, binary) :: {:ok, t} | {:error, VFS.Error.t()}
+  def append_file(impl, path, content)
 
   @doc """
   Create a directory at `path`. Options:

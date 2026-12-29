@@ -41,6 +41,32 @@ defmodule VFS.Memory do
   four times as deep. Nothing here limits path length; a consumer that
   accepts paths from untrusted input should.
 
+  ## Appending
+
+  `append_file/3` is implemented natively: the stored binary is extended
+  with `<>`, and the VM appends in place when the binary has spare
+  capacity at its end, which a binary built by appending does. A run of
+  appends to one file therefore costs work in proportion to the bytes
+  appended, whatever the size of the file: about 1 µs per 100-byte
+  append, measured from 100 KB up to 6 MB.
+
+  **That is true only while nothing reads the whole file between the
+  appends.** A read that goes through the file's bytes takes away the
+  VM's permission to extend the binary in place, and the next append
+  copies the whole file once before it is cheap again. Measured per
+  append when every append is preceded by `VFS.read_file/2`: about 60 µs
+  for a 1 MB file, 370 µs at 6 MB, 1.7 ms at 24 MB. `VFS.contents/2`
+  and a `stream_read/3` with `:line_range` measured the same or worse;
+  `stat/2` and a `stream_read/3` with only `:byte_range` did not have
+  this effect. So "append a line, then read the log back" still costs the
+  size of the log on every round, and is quadratic over a run; the
+  append itself is no longer what makes it so. To follow a growing file
+  cheaply, read the new part with `:byte_range` from the last size seen
+  (`stat/2` gives it).
+
+  The same applies to the first append after `write_file/4` or `new/1`
+  stored a binary that was not built by appending: it is copied once.
+
   ### Structs without an index
 
   A struct written by hand (`%VFS.Memory{tree: ...}`, where `children` is
@@ -388,33 +414,17 @@ defimpl VFS.Mountable, for: VFS.Memory do
     end
   end
 
-  def write_file(%Memory{} = mem, path, content, opts) when is_binary(content) do
-    mem = indexed(mem)
-    p = VFS.Path.normalize(path)
+  def write_file(%Memory{} = mem, path, content, _opts) when is_binary(content) do
+    store(mem, path, fn _old -> content end)
+  end
 
-    cond do
-      directory?(mem, p) ->
-        {:error, Error.new(:eisdir, path: p)}
-
-      ancestor_is_file?(mem, p) ->
-        {:error, Error.new(:enotdir, path: p)}
-
-      true ->
-        now = DateTime.utc_now()
-
-        content =
-          if Keyword.get(opts, :append, false),
-            do: Map.get(mem.tree, p, "") <> content,
-            else: content
-
-        {:ok,
-         %{
-           mem
-           | tree: Map.put(mem.tree, p, content),
-             mtimes: Map.put(mem.mtimes, p, now),
-             children: Memory.__link__(mem.children, p)
-         }}
-    end
+  # Native: the old content is extended, not read out and written back.
+  # `old <> content` reuses the spare capacity the VM leaves at the end of
+  # a binary built by appending, so a run of appends copies each byte a
+  # bounded number of times. See "Appending" in the moduledoc for when
+  # the VM has to copy the whole file instead.
+  def append_file(%Memory{} = mem, path, content) when is_binary(content) do
+    store(mem, path, fn old -> old <> content end)
   end
 
   def mkdir(%Memory{} = mem, path, opts) do
@@ -484,9 +494,34 @@ defimpl VFS.Mountable, for: VFS.Memory do
   # rebuild its index at every `stat` and `readdir`. Index once up front.
   def walk(%Memory{} = mem, root, opts), do: VFS.Default.walk(indexed(mem), root, opts)
 
-  def capabilities(_), do: MapSet.new([:read, :write, :mkdir, :append])
+  def capabilities(_), do: MapSet.new([:read, :write, :mkdir])
 
   # ── helpers ──
+
+  # The one place a file's content is set, for a write and an append
+  # alike: `content` maps the old content ("" for a missing file) to the
+  # new, and the parents, the mtime and the directory index follow.
+  defp store(%Memory{} = mem, path, content) do
+    mem = indexed(mem)
+    p = VFS.Path.normalize(path)
+
+    cond do
+      directory?(mem, p) ->
+        {:error, Error.new(:eisdir, path: p)}
+
+      ancestor_is_file?(mem, p) ->
+        {:error, Error.new(:enotdir, path: p)}
+
+      true ->
+        {:ok,
+         %{
+           mem
+           | tree: Map.put(mem.tree, p, content.(Map.get(mem.tree, p, ""))),
+             mtimes: Map.put(mem.mtimes, p, DateTime.utc_now()),
+             children: Memory.__link__(mem.children, p)
+         }}
+    end
+  end
 
   defp directory?(_mem, "/"), do: true
 

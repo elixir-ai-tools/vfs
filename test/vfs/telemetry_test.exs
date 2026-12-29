@@ -92,23 +92,56 @@ defmodule VFS.TelemetryTest do
     assert_received {:telemetry, [:vfs, :rm, :stop], _, _}
   end
 
-  test "append_file emits :start with bytes and :stop, and nothing for its inner read and write" do
-    fs = VFS.new() |> VFS.mount("/", VFS.Test.AppService.new(%{"/a" => "x"}))
-    {:ok, _} = VFS.append_file(fs, "/a", "abc")
+  # AppService takes the default append (a read then a write), Memory the
+  # native one, the mount table routes: one span whichever runs.
+  test "append_file emits one :start with bytes and one :stop, and no inner events" do
+    for backend <- [VFS.Test.AppService.new(%{"/a" => "x"}), VFS.Memory.new(%{"/a" => "x"})],
+        fs <- [backend, VFS.new() |> VFS.mount("/", backend)] do
+      impl = fs.__struct__
+      {:ok, _} = VFS.append_file(fs, "/a", "abc")
 
-    assert_received {:telemetry, [:vfs, :append_file, :start], %{system_time: _},
-                     %{path: "/a", impl: VFS, bytes: 3}}
+      assert_received {:telemetry, [:vfs, :append_file, :start], %{system_time: _},
+                       %{path: "/a", impl: ^impl, bytes: 3}}
 
-    assert_received {:telemetry, [:vfs, :append_file, :stop], %{duration: _}, %{path: "/a"}}
-    refute_received {:telemetry, [:vfs, :read_file, _], _, _}
-    refute_received {:telemetry, [:vfs, :write_file, _], _, _}
+      assert_received {:telemetry, [:vfs, :append_file, :stop], %{duration: _},
+                       %{path: "/a", impl: ^impl, bytes: 3} = meta}
+
+      refute is_map_key(meta, :error)
+      refute_received {:telemetry, [:vfs, :append_file, _], _, _}
+      refute_received {:telemetry, [:vfs, :read_file, _], _, _}
+      refute_received {:telemetry, [:vfs, :stream_read, _], _, _}
+      refute_received {:telemetry, [:vfs, :write_file, _], _, _}
+    end
   end
 
-  test "append_file puts the error in :stop metadata" do
-    {:error, _} = VFS.append_file(VFS.new(), "/a", "abc")
+  test "append_file puts the error in :stop metadata, with no inner events" do
+    ro = VFS.new() |> VFS.mount("/ro/sub", LazyFake.new(%{"/a" => "x"}))
+    cases = [{VFS.new(), "/a", :enoent}, {ro, "/ro/sub/a", :erofs}, {ro, "/ro", :eisdir}]
 
-    assert_received {:telemetry, [:vfs, :append_file, :stop], %{duration: _},
-                     %{error: %VFS.Error{kind: :enoent}}}
+    for {fs, path, kind} <- cases do
+      {:error, _} = VFS.append_file(fs, path, "abc")
+
+      assert_received {:telemetry, [:vfs, :append_file, :start], _, %{path: ^path, bytes: 3}}
+
+      assert_received {:telemetry, [:vfs, :append_file, :stop], %{duration: _},
+                       %{path: ^path, bytes: 3, error: %VFS.Error{kind: ^kind}}}
+
+      refute_received {:telemetry, [:vfs, :append_file, _], _, _}
+      refute_received {:telemetry, [:vfs, :read_file, _], _, _}
+      refute_received {:telemetry, [:vfs, :stream_read, _], _, _}
+      refute_received {:telemetry, [:vfs, :write_file, _], _, _}
+    end
+  end
+
+  test "append_file emits :exception for a path that is not absolute" do
+    assert_raise ArgumentError, fn -> VFS.append_file(VFS.Memory.new(), "relative", "abc") end
+
+    assert_received {:telemetry, [:vfs, :append_file, :start], _, %{path: "relative", bytes: 3}}
+
+    assert_received {:telemetry, [:vfs, :append_file, :exception], %{duration: _},
+                     %{path: "relative", kind: :error, reason: %ArgumentError{}}}
+
+    refute_received {:telemetry, [:vfs, :append_file, :stop], _, _}
   end
 
   test "rename emits :start/:stop with from and to" do

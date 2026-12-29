@@ -43,6 +43,7 @@ defmodule VFS do
       iex> {:ok, ["y"], _} = VFS.readdir(fs, "/x")
       iex> {:error, %VFS.Error{kind: :eisdir}} = VFS.read_file(fs, "/x")
       iex> {:error, %VFS.Error{kind: :eisdir}} = VFS.write_file(fs, "/x", "boom")
+      iex> {:error, %VFS.Error{kind: :eisdir}} = VFS.append_file(fs, "/x", "boom")
       iex> {:error, %VFS.Error{kind: :eexist}} = VFS.mkdir(fs, "/x")
       iex> {:ok, _} = VFS.mkdir(fs, "/x", parents: true)
       iex> {:error, %VFS.Error{kind: :eisdir}} = VFS.rm(fs, "/x")
@@ -73,8 +74,9 @@ defmodule VFS do
       `:enoent`, with or without `parents: true`: there is no backend
       to put it in. Mount one at `/` or `/x` first.
     * **The table answers before the covering mount does.** On a
-      synthetic directory under a read-only mount, `write_file/4` is
-      `:eisdir` and `rm/3` is `:eisdir` / `:exdev`, not `:erofs`.
+      synthetic directory under a read-only mount, `write_file/4` and
+      `append_file/3` are `:eisdir` and `rm/3` is `:eisdir` / `:exdev`,
+      not `:erofs`.
     * **`rm(fs, "/", recursive: true)` is `:exdev`** on any table with a
       mount below the root. To clear a workspace, remove each mount's
       contents: `readdir/2` the root and `rm/3` what it lists, mount by
@@ -100,8 +102,8 @@ defmodule VFS do
   Metadata always includes `%{impl: <impl module>}`. Errors land in the
   `:stop` event metadata as `%{error: %VFS.Error{...}}`.
 
-  `append_file/3` is a composition of protocol ops; it emits its own
-  event only, not the events of the read and write it is made of.
+  `append_file/3` emits its own event only, also when the backend's
+  append is the default read-then-write (`VFS.Default.append_file/3`).
 
   `rename/3` is a composition of protocol ops; it emits its own event
   only, not the events of the read, write and remove it is made of.
@@ -331,56 +333,82 @@ defmodule VFS do
   Add `content` to the end of the file at `path`, creating the file if it
   is missing.
 
-  A backend that lists the `:append` capability at `path` does this in one
-  `write_file/4` call. For any other backend it is a read followed by a
-  write of the whole file, so the result is the same and the cost is the
-  file size.
+  Everything but the content is as `write_file/4` at the same path: the
+  same handling of missing parent directories and the same errors.
+  Appending onto a directory is `:eisdir` (in a mount table that includes
+  a path with a mount below it, see "Synthetic directories" in the
+  moduledoc), a path beneath a file is `:enotdir`, a read-only mount is
+  `:erofs`, a path no mount owns is `:enoent`. On an error nothing is
+  written. Appending an empty binary to a missing file creates it empty.
 
-  Telemetry: `[:vfs, :append_file, :start | :stop]` with
-  `%{path, impl, bytes}`, where `bytes` is the size of `content`.
+  `content` must be a binary and `path` an absolute path; anything else
+  raises `ArgumentError`.
+
+  ## Cost
+
+  What an append costs is up to the backend that owns `path`
+  (`VFS.Mountable.append_file/3`):
+
+    * `VFS.Memory` appends in place: a run of appends to one file costs
+      work in proportion to the bytes appended, not to the size of the
+      file. **That holds only while nothing reads the whole file between
+      the appends.** Reading the file (`read_file/2`, `contents/2`) makes
+      the next append copy all of it once: about 370 µs per append for a
+      6 MB file. A loop that appends a line and then reads the log back
+      is still quadratic. See "Appending" in `VFS.Memory`.
+    * A backend without an append of its own gets the default,
+      `VFS.Default.append_file/3`: it reads the whole file and writes it
+      back, so every append costs the size of the file. On a backend
+      whose data lives outside its struct that pair is not atomic: a
+      change another writer makes between the read and the write is
+      lost.
+
+  ## Telemetry
+
+  `[:vfs, :append_file, :start | :stop | :exception]` with
+  `%{path, impl, bytes}`, where `bytes` is the size of `content`, not of
+  the file. One span per call: the read and write a default append is
+  made of emit nothing.
 
   ## Examples
 
       iex> mem = VFS.Memory.new(%{"/log" => "one\\n"})
       iex> {:ok, mem} = VFS.append_file(mem, "/log", "two\\n")
-      iex> {:ok, mem} = VFS.append_file(mem, "/new", "first\\n")
+      iex> {:ok, mem} = VFS.append_file(mem, "/new/log", "first\\n")
       iex> {:ok, "one\\ntwo\\n", mem} = VFS.read_file(mem, "/log")
-      iex> {:ok, "first\\n", _mem} = VFS.read_file(mem, "/new")
+      iex> {:ok, "first\\n", _mem} = VFS.read_file(mem, "/new/log")
+      iex> :ok
+      :ok
+
+      iex> fs = VFS.new() |> VFS.mount("/", VFS.Memory.new(%{"/dir/f" => "x"}))
+      iex> {:error, %VFS.Error{kind: :eisdir, path: "/dir"}} = VFS.append_file(fs, "/dir", "x")
+      iex> {:error, %VFS.Error{kind: :enotdir}} = VFS.append_file(fs, "/dir/f/below", "x")
       iex> :ok
       :ok
   """
   @spec append_file(Mountable.t(), String.t(), binary) ::
           {:ok, Mountable.t()} | {:error, Error.t()}
-  def append_file(impl, path, content) when is_binary(content) do
+  def append_file(impl, path, content) do
+    # Checked before the span: its metadata carries the content's size.
+    # The message gives the shape only; the content may be a secret.
+    if not is_binary(content) do
+      raise ArgumentError,
+            "VFS.append_file/3 expects a binary as its third argument (the content to append), " <>
+              "got: #{__describe__(content, :contents)}"
+    end
+
     span(
       :append_file,
       %{path: path, impl: impl_module(impl), bytes: byte_size(content)},
       fn ->
-        case append(impl, path, content) do
+        # Normalized here, like `rename/3`, so that a malformed path is
+        # the same `ArgumentError` whatever the backend does with paths.
+        case Mountable.append_file(impl, VPath.normalize(path), content) do
           {:ok, _} = ok -> {ok, %{}, %{}}
           {:error, %Error{} = err} -> {{:error, err}, %{}, %{error: err}}
         end
       end
     )
-  end
-
-  defp append(impl, path, content) do
-    # `in`, not `MapSet.member?/2`: dialyzer on OTP 28 loses the set's
-    # opacity across the spec'd `capabilities_at/2` call and rejects the latter.
-    if :append in capabilities_at(impl, path) do
-      Mountable.write_file(impl, path, content, append: true)
-    else
-      case Mountable.stream_read(impl, path, []) do
-        {:ok, stream, impl} ->
-          Mountable.write_file(impl, path, IO.iodata_to_binary([Enum.to_list(stream), content]), [])
-
-        {:error, %Error{kind: :enoent}} ->
-          Mountable.write_file(impl, path, content, [])
-
-        {:error, %Error{}} = error ->
-          error
-      end
-    end
   end
 
   @doc """
@@ -1702,25 +1730,29 @@ defimpl VFS.Mountable, for: VFS do
     end)
   end
 
-  # A backend ignores options it does not know, so `append: true` sent to
-  # one without `:append` would replace the file. Refuse it here, where the
-  # capability is known.
   def write_file(%VFS{} = vfs, path, content, opts) do
     p = VFS.Path.normalize(path)
 
-    with true <- Keyword.get(opts, :append, false),
-         {:ok, mp, sub, backend} <- VFS.__resolve__(vfs, p),
-         false <- :append in VFS.capabilities_at(backend, sub) do
-      {:error, Error.new(:enotsup, path: p, mount: mp)}
-    else
-      _ -> routed_write(vfs, p, content, opts)
-    end
-  end
-
-  defp routed_write(vfs, p, content, opts) do
     case route(vfs, p) do
       {:ok, mp, sub, backend} ->
         backend |> VFS.Mountable.write_file(sub, content, opts) |> mutated(vfs, p, mp)
+
+      {:synthetic, mp} ->
+        {:error, Error.new(:eisdir, path: p, mount: mp)}
+
+      :no_mount ->
+        {:error, Error.new(:enoent, path: p)}
+    end
+  end
+
+  # Routed exactly like `write_file/4`; the owning backend appends its
+  # own way (natively, or by `VFS.Default.append_file/3`).
+  def append_file(%VFS{} = vfs, path, content) do
+    p = VFS.Path.normalize(path)
+
+    case route(vfs, p) do
+      {:ok, mp, sub, backend} ->
+        backend |> VFS.Mountable.append_file(sub, content) |> mutated(vfs, p, mp)
 
       {:synthetic, mp} ->
         {:error, Error.new(:eisdir, path: p, mount: mp)}

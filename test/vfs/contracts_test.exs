@@ -1048,81 +1048,478 @@ defmodule VFS.ContractsTest do
   end
 
   # ─────────────────────────────────────────────────────────────────────
-  # CONTRACT: append_file/3 = read then write, whatever the backend
+  # CONTRACT: append_file/3 adds to the end, on every backend
   # ─────────────────────────────────────────────────────────────────────
   #
-  # Memory lists `:append` and takes the one-step path; AppService does
-  # not and takes the fallback. A caller must not be able to tell which
-  # ran, on one mount or through a mount table.
-  describe "append_file/3 — same result with and without :append" do
-    property "any interleaving of appends and writes matches a plain map of binaries" do
-      check all ops <-
+  # `append_file/3` is a `VFS.Mountable` callback. `VFS.Memory` implements
+  # it natively; AppService, the read-only fakes and DefaultAppend take the
+  # `VFS.Skeleton` default (a read then a write); a mount table routes it.
+  # A caller must not be able to tell which ran.
+  describe "append_file/3 — content read back is the concatenation" do
+    property "any history of appends and writes matches a plain map, errors match write_file" do
+      check all {name, paths} <- member_of(append_fixtures()),
+                ops <-
                   list_of(
-                    tuple(
-                      {member_of([:append, :write]),
-                       member_of(["/a", "/d/b", "/svc/a", "/svc/d/b"]), binary(max_length: 8)}
-                    ),
-                    max_length: 20
+                    tuple({member_of([:append, :write]), member_of(paths), binary(max_length: 8)}),
+                    max_length: 25
                   ),
-                max_runs: 100 do
+                max_runs: 300 do
         {fs, model} =
-          Enum.reduce(ops, {mixed_mounts(), %{}}, fn
-            {:append, path, bytes}, {fs, model} ->
-              {:ok, fs} = VFS.append_file(fs, path, bytes)
-              {fs, Map.update(model, path, bytes, &(&1 <> bytes))}
+          Enum.reduce(ops, {append_fixture(name), %{}}, fn {op, path, bytes}, {fs, model} ->
+            written = VFS.write_file(fs, path, bytes)
 
-            {:write, path, bytes}, {fs, model} ->
-              {:ok, fs} = VFS.write_file(fs, path, bytes)
-              {fs, Map.put(model, path, bytes)}
+            {result, expected} =
+              case op do
+                :write -> {written, bytes}
+                :append -> {VFS.append_file(fs, path, bytes), Map.get(model, path, "") <> bytes}
+              end
+
+            # Same answer as a write to the same path: accepted or not,
+            # and refused with the same kind, path and mount.
+            assert error_of(result) == error_of(written),
+                   "#{name}: #{op} at #{path} gave #{inspect(error_of(result))}, " <>
+                     "write_file gives #{inspect(error_of(written))}"
+
+            case result do
+              {:ok, fs} ->
+                assert {:ok, ^expected, fs} = VFS.read_file(fs, path)
+                {fs, Map.put(model, path, expected)}
+
+              {:error, %VFS.Error{}} ->
+                {fs, model}
+            end
           end)
 
+        # Nothing else moved: every file is still what the model says.
         for {path, expected} <- model do
           assert {:ok, ^expected, _} = VFS.read_file(fs, path)
         end
       end
     end
 
-    test "Memory lists :append, AppService does not" do
-      assert :append in VFS.capabilities(VFS.Memory.new())
-      refute :append in VFS.capabilities(VFS.Test.AppService.new())
+    property "the native append and the default are observably identical" do
+      paths = ["/a", "/d/b", "/d", "/a/x", "/"]
+
+      check all ops <-
+                  list_of(
+                    tuple(
+                      {member_of([:append, :write, :rm]), member_of(paths), binary(max_length: 8)}
+                    ),
+                    max_length: 25
+                  ),
+                max_runs: 200 do
+        apply_op = fn
+          fs, {:append, path, bytes} -> VFS.append_file(fs, path, bytes)
+          fs, {:write, path, bytes} -> VFS.write_file(fs, path, bytes)
+          fs, {:rm, path, _bytes} -> VFS.rm(fs, path)
+        end
+
+        {native, default} =
+          Enum.reduce(ops, {VFS.Memory.new(), VFS.Test.DefaultAppend.new(VFS.Memory.new())}, fn
+            op, {native, default} ->
+              a = apply_op.(native, op)
+              b = apply_op.(default, op)
+              assert error_of(a) == error_of(b), "#{inspect(op)}: #{inspect({a, b})}"
+              {threaded(a, native), threaded(b, default)}
+          end)
+
+        assert {:ok, contents, _} = VFS.contents(native)
+        assert {:ok, ^contents, _} = VFS.contents(default)
+
+        assert native |> VFS.walk("/", include_dirs: true) |> Enum.map(&shape/1) ==
+                 default |> VFS.walk("/", include_dirs: true) |> Enum.map(&shape/1)
+      end
+    end
+
+    # The regression that moved append into the protocol. Before, the
+    # helper sent `append: true` to `write_file/4` when the backend listed
+    # an `:append` capability. A wrapper that forwards its inner backend's
+    # `capabilities/1` but calls the inner `write_file/4` with its own
+    # opts inherited the capability without honouring it, and the append
+    # silently REPLACED the file. An append may fail; it may never replace.
+    test "a wrapper that forwards capabilities and drops write opts appends, bare and mounted" do
+      wrapper = VFS.Test.DefaultAppend.new(VFS.Memory.new(%{"/log" => "one\n"}))
+      assert VFS.capabilities(wrapper) == VFS.capabilities(VFS.Memory.new())
+
+      {:ok, bare} = VFS.append_file(wrapper, "/log", "two\n")
+      assert {:ok, "one\ntwo\n", _} = VFS.read_file(bare, "/log")
+
+      mounted = VFS.new() |> VFS.mount("/w", wrapper)
+      {:ok, mounted} = VFS.append_file(mounted, "/w/log", "two\n")
+      assert {:ok, "one\ntwo\n", _} = VFS.read_file(mounted, "/w/log")
+
+      nested = VFS.new() |> VFS.mount("/n", VFS.new() |> VFS.mount("/w", wrapper))
+      {:ok, nested} = VFS.append_file(nested, "/n/w/log", "two\n")
+      assert {:ok, "one\ntwo\n", _} = VFS.read_file(nested, "/n/w/log")
+    end
+
+    test "there is no :append capability and no append option on write_file" do
+      refute :append in VFS.capabilities(VFS.Memory.new())
+
+      # An option the protocol does not define is ignored: a write replaces.
+      {:ok, mem} = VFS.write_file(VFS.Memory.new(%{"/f" => "old"}), "/f", "new", append: true)
+      assert {:ok, "new", _} = VFS.read_file(mem, "/f")
+
+      {:ok, fs} = VFS.write_file(mixed_mounts(), "/svc/f", "old")
+      {:ok, fs} = VFS.write_file(fs, "/svc/f", "new", append: true)
+      assert {:ok, "new", _} = VFS.read_file(fs, "/svc/f")
+    end
+
+    test "every protocol implementation in the suite exports append_file/3" do
+      for backend <- [
+            VFS.new(),
+            VFS.Memory.new(),
+            VFS.Test.AppService.new(),
+            VFS.Test.LazyFake.new(),
+            VFS.Test.GitFake.commit(%{}),
+            VFS.Test.PassThrough.new(VFS.Memory.new()),
+            VFS.Test.DefaultAppend.new(VFS.Memory.new())
+          ] do
+        impl = VFS.Mountable.impl_for!(backend)
+        assert Code.ensure_loaded?(impl)
+        assert function_exported?(impl, :append_file, 3), inspect(impl)
+      end
+    end
+
+    test "a wrapper with a native append_file forwards it to the inner backend" do
+      wrapped = VFS.Test.PassThrough.new(VFS.Memory.new(%{"/log" => "one\n"}))
+      {:ok, wrapped} = VFS.append_file(wrapped, "/log", "two\n")
+      assert {:ok, "one\ntwo\n", _} = VFS.read_file(wrapped, "/log")
     end
 
     test "a read-only mount refuses with :erofs, for a present and a missing file" do
       fs = mixed_mounts()
-      assert {:error, %VFS.Error{kind: :erofs, mount: "/ro"}} = VFS.append_file(fs, "/ro/a", "x")
-      assert {:error, %VFS.Error{kind: :erofs, mount: "/ro"}} = VFS.append_file(fs, "/ro/new", "x")
+
+      assert {:error, %VFS.Error{kind: :erofs, path: "/ro/a", mount: "/ro"}} =
+               VFS.append_file(fs, "/ro/a", "x")
+
+      assert {:error, %VFS.Error{kind: :erofs, path: "/ro/new", mount: "/ro"}} =
+               VFS.append_file(fs, "/ro/new", "x")
+
+      assert {:ok, "ro", _} = VFS.read_file(fs, "/ro/a")
     end
 
     test "a path no mount owns returns :enoent" do
-      assert {:error, %VFS.Error{kind: :enoent}} = VFS.append_file(VFS.new(), "/x", "y")
+      assert {:error, %VFS.Error{kind: :enoent, path: "/x", mount: nil}} =
+               VFS.append_file(VFS.new(), "/x", "y")
     end
 
-    # Backends ignore options they do not know, so passing `append: true`
-    # to one without `:append` would replace the file. The mount table
-    # knows the capability and must refuse rather than forward it.
-    test "a mount table refuses append: true for a mount without :append, file untouched" do
-      {:ok, fs} = VFS.write_file(mixed_mounts(), "/svc/f", "keep")
-
-      assert {:error, %VFS.Error{kind: :enotsup, path: "/svc/f", mount: "/svc"}} =
-               VFS.write_file(fs, "/svc/f", "lost", append: true)
-
-      assert {:ok, "keep", _} = VFS.read_file(fs, "/svc/f")
-
-      assert {:error, %VFS.Error{kind: :enoent}} =
-               VFS.write_file(VFS.new(), "/f", "x", append: true)
-    end
-
-    test "append: true reaches an :append backend through nested mount tables" do
-      inner =
+    test "a synthetic directory is :eisdir, whatever the backend above holds there" do
+      # The root backend holds a FILE at /x; the mount below shadows it.
+      fs =
         VFS.new()
-        |> VFS.mount("/svc", VFS.Test.AppService.new())
-        |> VFS.mount("/", VFS.Memory.new())
+        |> VFS.mount("/", VFS.Memory.new(%{"/x" => "shadowed"}))
+        |> VFS.mount("/x/y", VFS.Memory.new())
+        |> VFS.mount("/ro", VFS.Test.GitFake.commit(%{}))
+        |> VFS.mount("/ro/sub/m", VFS.Memory.new())
 
+      assert {:error, %VFS.Error{kind: :eisdir, path: "/x", mount: "/"}} =
+               VFS.append_file(fs, "/x", "boom")
+
+      # The table answers before a read-only mount does, as for write_file.
+      assert {:error, %VFS.Error{kind: :eisdir, path: "/ro/sub", mount: "/ro"}} =
+               VFS.append_file(fs, "/ro/sub", "boom")
+
+      rootless = VFS.new() |> VFS.mount("/x/y", VFS.Memory.new())
+
+      assert {:error, %VFS.Error{kind: :eisdir, path: "/x", mount: nil}} =
+               VFS.append_file(rootless, "/x", "boom")
+
+      # The shadowed file in the root backend was not appended to.
+      assert {"/", %VFS.Memory{tree: %{"/x" => "shadowed"}}} = List.last(VFS.mounts(fs))
+    end
+
+    test "errors carry the user's path and the mountpoint, through nested tables" do
+      inner = VFS.new() |> VFS.mount("/m", VFS.Memory.new(%{"/dir/f" => "x"}))
       fs = VFS.new() |> VFS.mount("/n", inner)
 
-      {:ok, fs} = VFS.write_file(fs, "/n/f", "a", append: true)
-      {:ok, fs} = VFS.write_file(fs, "/n/f", "b", append: true)
-      assert {:ok, "ab", _} = VFS.read_file(fs, "/n/f")
+      assert {:error, %VFS.Error{kind: :eisdir, path: "/n/m/dir", mount: "/n"} = err} =
+               VFS.append_file(fs, "/n/m/../m/dir", "x")
+
+      assert Exception.message(err) =~ "/n/m/dir"
+
+      assert {:error, %VFS.Error{kind: :enotdir, path: "/n/m/dir/f/g", mount: "/n"}} =
+               VFS.append_file(fs, "/n/m/dir/f/g", "x")
+    end
+
+    test "state is threaded back into the right mount slot" do
+      fs =
+        VFS.new()
+        |> VFS.mount("/", VFS.Memory.new(%{"/keep" => "k"}))
+        |> VFS.mount("/svc", VFS.Test.AppService.new(%{"/log" => "one\n"}))
+
+      {:ok, fs} = VFS.append_file(fs, "/svc/log", "two\n")
+      {:ok, fs} = VFS.append_file(fs, "/log", "root\n")
+
+      assert [{"/svc", %VFS.Test.AppService{} = svc}, {"/", %VFS.Memory{} = mem}] = VFS.mounts(fs)
+      assert svc.storage == %{"/log" => "one\ntwo\n"}
+      assert mem.tree == %{"/keep" => "k", "/log" => "root\n"}
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: the default append_file/3 (VFS.Default.append_file/3)
+  # ─────────────────────────────────────────────────────────────────────
+  describe "VFS.Default.append_file/3 — a read then a write through the impl's own ops" do
+    # AppService counts cache hits and misses in its struct. The default
+    # reads the file (a miss, which fills the cache) and must hand the
+    # impl that read returned to the write. Writing with the impl it was
+    # given instead loses the counted miss.
+    test "the impl returned by the read is the one written to" do
+      svc = VFS.Test.AppService.new(%{"/log" => "one\n"})
+
+      {:ok, svc} = VFS.Mountable.append_file(svc, "/log", "two\n")
+      assert %{misses: 1, hits: 0} = svc
+
+      {:ok, svc} = VFS.Mountable.append_file(svc, "/log", "three\n")
+      assert %{misses: 1, hits: 1} = svc
+      assert {:ok, "one\ntwo\nthree\n", %{misses: 1, hits: 2}} = VFS.read_file(svc, "/log")
+    end
+
+    test "the same holds through the helper and a mount table" do
+      fs = VFS.new() |> VFS.mount("/svc", VFS.Test.AppService.new(%{"/log" => "one\n"}))
+      {:ok, fs} = VFS.append_file(fs, "/svc/log", "two\n")
+      {:ok, fs} = VFS.append_file(fs, "/svc/log", "three\n")
+      assert [{"/svc", %{misses: 1, hits: 1}}] = VFS.mounts(fs)
+    end
+
+    property "for any appends: one cache miss in total, and a hit for every later append" do
+      check all chunks <- list_of(binary(max_length: 6), min_length: 1, max_length: 10) do
+        seeded = VFS.Test.AppService.new(%{"/log" => "seed"})
+
+        threaded =
+          Enum.reduce(chunks, seeded, fn chunk, svc ->
+            {:ok, svc} = VFS.append_file(svc, "/log", chunk)
+            svc
+          end)
+
+        assert threaded.misses == 1
+        assert threaded.hits == length(chunks) - 1
+        assert {:ok, read, _} = VFS.read_file(threaded, "/log")
+        assert read == "seed" <> IO.iodata_to_binary(chunks)
+      end
+    end
+
+    test "a missing file is created without a read miss" do
+      {:ok, svc} = VFS.Mountable.append_file(VFS.Test.AppService.new(), "/new", "first\n")
+      assert %{misses: 0, hits: 0, storage: %{"/new" => "first\n"}} = svc
+    end
+
+    # A refused append must not make a lazy backend fetch the blob it
+    # would have appended to.
+    test "a read-only lazy backend refuses without a cache miss, bare and mounted" do
+      VFS.Test.TelemetryHelper.attach!([[:vfs, :cache, :hit], [:vfs, :cache, :miss]])
+      lazy = VFS.Test.LazyFake.new(%{"/blob" => "big"})
+
+      assert {:error, %VFS.Error{kind: :erofs, path: "/blob"}} =
+               VFS.Mountable.append_file(lazy, "/blob", "x")
+
+      assert {:error, %VFS.Error{kind: :erofs, path: "/blob"}} =
+               VFS.append_file(lazy, "/blob", "x")
+
+      assert {:error, %VFS.Error{kind: :erofs, path: "/new"}} =
+               VFS.append_file(lazy, "/new", "x")
+
+      fs = VFS.new() |> VFS.mount("/git", lazy)
+
+      assert {:error, %VFS.Error{kind: :erofs, path: "/git/blob", mount: "/git"}} =
+               VFS.append_file(fs, "/git/blob", "x")
+
+      refute_received {:telemetry, [:vfs, :cache, _], _, _}
+
+      # The fixture does count: a read is a miss.
+      {:ok, "big", _} = VFS.read_file(lazy, "/blob")
+      assert_received {:telemetry, [:vfs, :cache, :miss], _, %{path: "/blob"}}
+    end
+
+    test "a read-only backend's refusal is its write_file's, for every read-only fake" do
+      for backend <- [
+            VFS.Test.LazyFake.new(%{"/a" => "x", "/d/e" => "y"}),
+            VFS.Test.GitFake.commit(%{"/a" => "x", "/d/e" => "y"}),
+            VFS.Test.LazyDir.new(),
+            VFS.Test.UnknownSize.new(%{"/a" => "x", "/d/e" => "y"})
+          ],
+          path <- ["/a", "/d", "/d/e", "/a/b", "/missing", "/"] do
+        assert error_of(VFS.append_file(backend, path, "z")) ==
+                 error_of(VFS.write_file(backend, path, "z"))
+      end
+    end
+
+    test "a read error other than a missing file is returned and nothing is written" do
+      {:ok, svc} = VFS.write_file(VFS.Test.AppService.new(), "/dir/x", "y")
+
+      assert {:error, %VFS.Error{kind: :eisdir, path: "/dir"}} =
+               VFS.Default.append_file(svc, "/dir", "no")
+    end
+
+    test "normalizes the path and raises ArgumentError for one that is not absolute" do
+      {:ok, svc} = VFS.Default.append_file(VFS.Test.AppService.new(), "/a/../log", "x")
+      assert svc.storage == %{"/log" => "x"}
+
+      lazy = VFS.Test.LazyFake.new()
+
+      assert {:error, %VFS.Error{kind: :erofs, path: "/log"}} =
+               VFS.Default.append_file(lazy, "/a/../log", "x")
+
+      assert_raise ArgumentError, ~r/must be absolute/, fn ->
+        VFS.Default.append_file(lazy, "log", "x")
+      end
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: append_file/3 arguments — ArgumentError or a tagged result
+  # ─────────────────────────────────────────────────────────────────────
+  describe "adversarial inputs: append_file/3" do
+    property "any path and content: a result tuple or ArgumentError, never another exception" do
+      seed = %{"/a" => "x", "/d/e" => "y"}
+
+      backends = [
+        VFS.Memory.new(seed),
+        VFS.Test.AppService.new(seed),
+        VFS.Test.DefaultAppend.new(VFS.Memory.new(seed)),
+        VFS.Test.PassThrough.new(VFS.Memory.new(seed)),
+        VFS.Test.LazyFake.new(seed),
+        VFS.new() |> VFS.mount("/", VFS.Memory.new(seed)) |> VFS.mount("/m/n", VFS.Memory.new()),
+        VFS.new()
+      ]
+
+      path =
+        one_of([
+          member_of(["/a", "/d", "/d/e", "/m", "/m/n/x", "/", "a", "", "./a", "../a"]),
+          normalized_path_gen(),
+          string(:printable),
+          map(binary(), &("/" <> &1)),
+          binary(),
+          term()
+        ])
+
+      content =
+        one_of([binary(), member_of([nil, :atom, 1, 1.5, ~c"chars", ["io", "data"]]), term()])
+
+      check all path <- path,
+                content <- content,
+                fs <- member_of(backends),
+                max_runs: 400 do
+        result =
+          try do
+            VFS.append_file(fs, path, content)
+          rescue
+            e -> {:raised, e}
+          end
+
+        cond do
+          not is_binary(content) ->
+            assert {:raised, %ArgumentError{message: message}} = result
+            assert message =~ "VFS.append_file/3"
+
+          not absolute?(path) ->
+            # The same error the other helpers raise for the same path.
+            expected = assert_raise ArgumentError, fn -> VFS.read_file(fs, path) end
+            assert {:raised, %ArgumentError{message: message}} = result
+            assert message == expected.message
+
+          true ->
+            case result do
+              {:ok, fs} ->
+                assert is_struct(fs)
+
+              {:error, %VFS.Error{kind: kind}} ->
+                assert kind in [:enoent, :eisdir, :enotdir, :erofs]
+            end
+        end
+      end
+    end
+
+    test "the content error names the function and never echoes the content" do
+      for secret <- [:"sk-live-atom", ["sk-live-list"], %{"sk-live-key" => "sk-live-value"}, 4242] do
+        error =
+          assert_raise ArgumentError, fn -> VFS.append_file(VFS.Memory.new(), "/a", secret) end
+
+        assert error.message =~ "VFS.append_file/3 expects a binary"
+        refute error.message =~ "sk-live"
+        refute error.message =~ "4242"
+      end
+    end
+
+    test "a bad path and bad content together still raise ArgumentError" do
+      for {path, content} <- [{"relative", nil}, {nil, nil}, {"", ["x"]}] do
+        assert_raise ArgumentError, fn -> VFS.append_file(VFS.Memory.new(), path, content) end
+      end
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: VFS.Memory appends in place
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # Issue #4: a script that logs line by line must not pay the size of
+  # the log for every line.
+  describe "VFS.Memory: N appends to one file cost work linear in N" do
+    # Reductions, not wall-clock (see "writing N files" above). Linear
+    # work gives a ratio near 4 when N quadruples; a read-then-write per
+    # append gives about 14 with these 1,000-byte chunks (the VM charges
+    # reductions for the bytes `IO.iodata_to_binary/1` copies).
+    test "through the protocol" do
+      chunk = String.duplicate("x", 1_000)
+      small = reductions(fn -> append_n(VFS.Memory.new(), "/log", chunk, 1_000) end)
+      large = reductions(fn -> append_n(VFS.Memory.new(), "/log", chunk, 4_000) end)
+
+      assert large < small * 8,
+             "4x the appends cost #{Float.round(large / small, 1)}x the work"
+    end
+
+    test "through the helper and a mount table" do
+      chunk = String.duplicate("x", 1_000)
+      fs = VFS.new() |> VFS.mount("/", VFS.Memory.new())
+
+      run = fn n ->
+        reductions(fn ->
+          Enum.reduce(1..n, fs, fn _, fs ->
+            {:ok, fs} = VFS.append_file(fs, "/log", chunk)
+            fs
+          end)
+        end)
+      end
+
+      small = run.(1_000)
+      large = run.(4_000)
+
+      assert large < small * 8,
+             "4x the appends cost #{Float.round(large / small, 1)}x the work"
+    end
+
+    # The measurement has teeth: the default over the same backend, which
+    # reads and rewrites the whole file, is caught by the same bound.
+    test "the default's read-then-write is visibly not linear" do
+      chunk = String.duplicate("x", 1_000)
+      default = VFS.Test.DefaultAppend.new(VFS.Memory.new())
+      small = reductions(fn -> append_n(default, "/log", chunk, 1_000) end)
+      large = reductions(fn -> append_n(default, "/log", chunk, 4_000) end)
+
+      assert large > small * 8
+    end
+
+    test "appended content, mtime and the directory index are those of a write" do
+      {:ok, appended} = VFS.Mountable.append_file(VFS.Memory.new(), "/d/e/log", "one\n")
+      {:ok, written} = VFS.Mountable.write_file(VFS.Memory.new(), "/d/e/log", "one\n", [])
+
+      assert appended.tree == written.tree
+      assert appended.children == written.children
+      assert appended.dirs == written.dirs
+      assert {:ok, ["e"], _} = VFS.readdir(appended, "/d")
+
+      {:ok, %VFS.Stat{mtime: before, size: 4}, _} = VFS.stat(appended, "/d/e/log")
+      {:ok, appended} = VFS.Mountable.append_file(appended, "/d/e/log", "two\n")
+      {:ok, %VFS.Stat{mtime: later, size: 8}, _} = VFS.stat(appended, "/d/e/log")
+      assert DateTime.compare(later, before) in [:gt, :eq]
+    end
+
+    test "a hand-built, unindexed struct is indexed by an append" do
+      by_hand = %VFS.Memory{tree: %{"/d/a" => "x"}, mtimes: %{"/d/a" => DateTime.utc_now()}}
+      {:ok, mem} = VFS.Mountable.append_file(by_hand, "/d/b", "y")
+      assert {:ok, ["a", "b"], _} = VFS.readdir(mem, "/d")
+      assert {:error, %VFS.Error{kind: :eisdir}} = VFS.Mountable.append_file(by_hand, "/d", "y")
     end
   end
 
@@ -3637,7 +4034,72 @@ defmodule VFS.ContractsTest do
 
   defp capability_atom?(term), do: is_atom(term) and term not in [nil, true, false]
 
-  # An `:append` backend, one without it, and a read-only one.
+  # ── append_file/3 fixtures ──
+
+  # Each fixture with the paths its histories draw from: files, a
+  # directory once a file is written beneath it, a path beneath a file,
+  # read-only mounts, synthetic directories and paths no mount owns.
+  defp append_fixtures do
+    bare = ["/a", "/d/b", "/d", "/a/x", "/"]
+
+    [
+      {:memory, bare},
+      {:app_service, bare},
+      {:default_over_memory, bare},
+      {:default_over_app_service, bare},
+      {:pass_through, bare},
+      {:read_only, ["/a", "/d", "/d/e", "/new", "/"]},
+      {:table,
+       ["/a", "/d/b", "/d", "/svc/a", "/svc/d/b", "/svc", "/w/a", "/ro/a", "/ro/new", "/ro"] ++
+         ["/x", "/x/new", "/x/y", "/x/y/k", "/n", "/n/f", "/n/svc/g", "/n/q", "/n/q/r/s", "/n/ro/a"]},
+      {:rootless, ["/x", "/x/new", "/x/y", "/x/y/k", "/z", "/"]}
+    ]
+  end
+
+  defp append_fixture(:memory), do: VFS.Memory.new()
+  defp append_fixture(:app_service), do: VFS.Test.AppService.new()
+  defp append_fixture(:default_over_memory), do: VFS.Test.DefaultAppend.new(VFS.Memory.new())
+
+  defp append_fixture(:default_over_app_service),
+    do: VFS.Test.DefaultAppend.new(VFS.Test.AppService.new())
+
+  defp append_fixture(:pass_through), do: VFS.Test.PassThrough.new(VFS.Memory.new())
+  defp append_fixture(:read_only), do: VFS.Test.LazyFake.new(%{"/a" => "ro", "/d/e" => "ro"})
+
+  defp append_fixture(:table) do
+    nested =
+      VFS.new()
+      |> VFS.mount("/", VFS.Memory.new())
+      |> VFS.mount("/svc", VFS.Test.AppService.new())
+      |> VFS.mount("/q/r", VFS.Memory.new())
+      |> VFS.mount("/ro", VFS.Test.LazyFake.new(%{"/a" => "ro"}))
+
+    mixed_mounts()
+    |> VFS.mount("/w", VFS.Test.DefaultAppend.new(VFS.Memory.new()))
+    |> VFS.mount("/x/y", VFS.Memory.new())
+    |> VFS.mount("/n", nested)
+  end
+
+  defp append_fixture(:rootless), do: VFS.new() |> VFS.mount("/x/y", VFS.Memory.new())
+
+  # What a caller can match on in a refusal; `:ok` for a success.
+  defp error_of({:error, %VFS.Error{kind: kind, path: path, mount: mount}}), do: {kind, path, mount}
+  defp error_of(ok) when elem(ok, 0) == :ok, do: :ok
+
+  defp threaded({:ok, fs}, _previous), do: fs
+  defp threaded({:error, %VFS.Error{}}, previous), do: previous
+
+  defp shape({path, %VFS.Stat{type: type, size: size}}), do: {path, type, size}
+
+  defp append_n(fs, path, chunk, n) do
+    Enum.reduce(1..n, fs, fn _, fs ->
+      {:ok, fs} = VFS.Mountable.append_file(fs, path, chunk)
+      fs
+    end)
+  end
+
+  # A backend with a native append, one that takes the default, and a
+  # read-only one.
   defp mixed_mounts do
     VFS.new()
     |> VFS.mount("/", VFS.Memory.new())
