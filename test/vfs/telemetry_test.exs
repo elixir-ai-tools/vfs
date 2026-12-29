@@ -20,6 +20,8 @@ defmodule VFS.TelemetryTest do
          [:vfs, :materialize],
          [:vfs, :mkdir],
          [:vfs, :rm],
+         [:vfs, :rm],
+         [:vfs, :rename],
          [:vfs, :contents],
          [:vfs, :diff]
        ])}
@@ -87,6 +89,25 @@ defmodule VFS.TelemetryTest do
 
     assert_received {:telemetry, [:vfs, :rm, :start], _, _}
     assert_received {:telemetry, [:vfs, :rm, :stop], _, _}
+  end
+
+  test "rename emits :start/:stop with from and to" do
+    fs = VFS.new() |> VFS.mount("/", VFS.Memory.new(%{"/a" => "x"}))
+    {:ok, _} = VFS.rename(fs, "/a", "/b")
+
+    assert_received {:telemetry, [:vfs, :rename, :start], %{system_time: _},
+                     %{from: "/a", to: "/b", impl: VFS}}
+
+    assert_received {:telemetry, [:vfs, :rename, :stop], %{duration: _}, %{from: "/a", to: "/b"}}
+    refute_received {:telemetry, [:vfs, :write_file, _], _, _}
+    refute_received {:telemetry, [:vfs, :rm, _], _, _}
+  end
+
+  test "rename puts the error in :stop metadata" do
+    {:error, _} = VFS.rename(VFS.new(), "/a", "/b")
+
+    assert_received {:telemetry, [:vfs, :rename, :stop], %{duration: _},
+                     %{error: %VFS.Error{kind: :enoent}}}
   end
 
   test "contents emits :start then :stop with files and bytes, and no other helper's events" do

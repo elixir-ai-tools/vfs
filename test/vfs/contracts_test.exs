@@ -439,6 +439,338 @@ defmodule VFS.ContractsTest do
   end
 
   # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: rename/3 moves one file within one mount
+  # ─────────────────────────────────────────────────────────────────────
+  describe "rename/3 — moves within a mount, :exdev across mounts" do
+    # Paths where one can be a prefix of another, so a rename can meet a
+    # directory (:eisdir) or a file where a directory is needed (:enotdir).
+    # Run on a bare backend, through a mount table (one mount at "/m"), and
+    # through tables where "/x" is a synthetic directory: a directory only
+    # because of the mount at "/x/y", with and without a root mount.
+    @rename_cases [
+      {"a bare VFS.Memory", :bare, ["/a", "/a/b", "/a/b/c", "/b", "/d/c"]},
+      {"a mount table", ["/m"], ["/m/a", "/m/a/b", "/m/a/b/c", "/m/b", "/m/d/c"]},
+      {"a mount table with a synthetic directory", ["/", "/x/y"],
+       ["/a", "/a/b", "/x", "/x/new", "/x/y", "/x/y/f", "/x/y/f/g", "/b"]},
+      {"a rootless mount table with a synthetic directory", ["/x/y"],
+       ["/a", "/x", "/x/new", "/x/y", "/x/y/f", "/x/y/f/g", "/x/y/h"]}
+    ]
+
+    for {label, mounts, paths} <- @rename_cases do
+      property "any sequence of writes and renames on #{label} matches a plain map of binaries" do
+        mounts = unquote(mounts)
+        paths = unquote(paths)
+
+        start = rename_start(mounts)
+
+        op =
+          one_of([
+            tuple({constant(:write), member_of(paths), binary(max_length: 6)}),
+            tuple({constant(:rename), member_of(paths), member_of(paths)})
+          ])
+
+        check all ops <- list_of(op, max_length: 20), max_runs: 200 do
+          {fs, model} =
+            Enum.reduce(ops, {start, %{}}, fn op, {fs, model} ->
+              {result, expected} =
+                case op do
+                  {:write, path, bytes} ->
+                    {VFS.write_file(fs, path, bytes), model_write(model, mounts, path, bytes)}
+
+                  {:rename, from, to} ->
+                    {VFS.rename(fs, from, to), model_rename(model, mounts, from, to)}
+                end
+
+              case {result, expected} do
+                {{:ok, fs}, {:ok, model}} ->
+                  {fs, model}
+
+                {{:error, %VFS.Error{kind: kind}}, {:error, kind}} ->
+                  {fs, model}
+
+                {got, _} ->
+                  flunk(
+                    "#{inspect(op)} on #{inspect(model)}: got #{inspect(got)}, " <>
+                      "the model predicts #{inspect(expected)}"
+                  )
+              end
+            end)
+
+          walked = fs |> VFS.walk("/") |> Enum.map(&elem(&1, 0)) |> Enum.sort()
+          assert walked == model |> Map.keys() |> Enum.sort()
+
+          for {path, expected} <- model do
+            assert {:ok, ^expected, _} = VFS.read_file(fs, path)
+          end
+        end
+      end
+    end
+
+    # A synthetic directory is a path that is a directory only because a
+    # mount sits beneath it: "/x" with a mount at "/x/y". rename/3 promises
+    # :eisdir for a directory at either end; these pin that the promise
+    # covers this kind of directory, with and without a root mount.
+    for {label, root?} <- [{"with a root mount", true}, {"with no root mount", false}] do
+      test "to a synthetic directory is :eisdir and keeps the source, #{label}" do
+        fs = synthetic_mounts(unquote(root?))
+        # A source the table can hold in either shape, and one in each mount.
+        sources = if unquote(root?), do: ["/a.txt", "/x/y/k"], else: ["/x/y/k"]
+
+        for from <- sources do
+          {:ok, fs} = VFS.write_file(fs, from, "body")
+
+          assert {:error, %VFS.Error{kind: :eisdir, path: "/x"}} = VFS.rename(fs, from, "/x")
+          assert {:ok, "body", _} = VFS.read_file(fs, from)
+          assert {:ok, %VFS.Stat{type: :directory}, _} = VFS.stat(fs, "/x")
+          assert {:ok, ["y"], _} = VFS.readdir(fs, "/x")
+        end
+      end
+
+      test "from a synthetic directory is :eisdir and creates nothing, #{label}" do
+        fs = synthetic_mounts(unquote(root?))
+        before = fs |> VFS.walk("/", include_dirs: true) |> Enum.sort()
+
+        for to <- ["/b.txt", "/x/y/b.txt", "/x", "/elsewhere/b"] do
+          assert {:error, %VFS.Error{kind: :eisdir, path: "/x"}} = VFS.rename(fs, "/x", to)
+        end
+
+        assert before == fs |> VFS.walk("/", include_dirs: true) |> Enum.sort()
+        assert {false, _} = VFS.exists?(fs, "/b.txt")
+        assert {false, _} = VFS.exists?(fs, "/x/y/b.txt")
+      end
+    end
+
+    test "a backend file shadowed by a mount beneath it is a directory to rename, until umount" do
+      fs =
+        VFS.new()
+        |> VFS.mount("/", VFS.Memory.new(%{"/x" => "shadowed", "/a.txt" => "body"}))
+        |> VFS.mount("/x/y", VFS.Memory.new(%{"/k" => "K"}))
+
+      assert {:error, %VFS.Error{kind: :eisdir, path: "/x"}} = VFS.rename(fs, "/x", "/b.txt")
+      assert {:error, %VFS.Error{kind: :eisdir, path: "/x"}} = VFS.rename(fs, "/a.txt", "/x")
+      assert {:error, %VFS.Error{kind: :eisdir, path: "/x"}} = VFS.rename(fs, "/x/y/k", "/x")
+      assert {:ok, "body", _} = VFS.read_file(fs, "/a.txt")
+      assert {false, _} = VFS.exists?(fs, "/b.txt")
+
+      # As for a write: the root backend still holds a file at "/x", so
+      # nothing can be put below it there (moduledoc, "Synthetic directories").
+      assert {:error, %VFS.Error{kind: :enotdir}} = VFS.rename(fs, "/a.txt", "/x/new")
+      assert {:ok, "body", _} = VFS.read_file(fs, "/a.txt")
+
+      # The file is still in the root backend, byte for byte.
+      assert [{"/x/y", _}, {"/", root}] = VFS.mounts(fs)
+      assert {:ok, "shadowed", _} = VFS.read_file(root, "/x")
+
+      fs = VFS.umount(fs, "/x/y")
+      assert {:ok, %VFS.Stat{type: :regular}, _} = VFS.stat(fs, "/x")
+      assert {:ok, fs} = VFS.rename(fs, "/x", "/b.txt")
+      assert {:ok, "shadowed", fs} = VFS.read_file(fs, "/b.txt")
+      assert {:ok, fs} = VFS.rename(fs, "/a.txt", "/x")
+      assert {:ok, "body", _} = VFS.read_file(fs, "/x")
+    end
+
+    # A child of a synthetic directory belongs to whichever mount routes
+    # it, which is never the mount that made the directory synthetic.
+    test "to a child of a synthetic directory: the mount that owns the child decides" do
+      fs = synthetic_mounts(true)
+      {:ok, fs} = VFS.write_file(fs, "/a.txt", "body")
+      {:ok, fs} = VFS.write_file(fs, "/x/y/k", "K")
+
+      # "/x/new" is routed to the root mount, as "/a.txt" is: a plain move.
+      assert {:ok, moved} = VFS.rename(fs, "/a.txt", "/x/new")
+      assert {:ok, "body", moved} = VFS.read_file(moved, "/x/new")
+      assert {false, moved} = VFS.exists?(moved, "/a.txt")
+      # The synthetic directory now has a real entry beside the mount.
+      assert {:ok, ["new", "y"], moved} = VFS.readdir(moved, "/x")
+      assert {:ok, back} = VFS.rename(moved, "/x/new", "/a.txt")
+      assert {:ok, "body", _} = VFS.read_file(back, "/a.txt")
+
+      # From the mount beneath, "/x/new" is another mount.
+      assert {:error, %VFS.Error{kind: :exdev, path: "/x/new", mount: "/"}} =
+               VFS.rename(fs, "/x/y/k", "/x/new")
+
+      assert {:ok, "K", _} = VFS.read_file(fs, "/x/y/k")
+      assert {false, _} = VFS.exists?(fs, "/x/new")
+    end
+
+    test "to a child of a synthetic directory no mount owns is :exdev; a missing source is :enoent" do
+      fs = synthetic_mounts(false)
+      {:ok, fs} = VFS.write_file(fs, "/x/y/k", "K")
+
+      # A plain write there has nowhere to go; a rename says why it cannot.
+      assert {:error, %VFS.Error{kind: :enoent}} = VFS.write_file(fs, "/x/new", "body")
+
+      assert {:error, %VFS.Error{kind: :exdev, path: "/x/new", mount: nil}} =
+               VFS.rename(fs, "/x/y/k", "/x/new")
+
+      assert {:ok, "K", _} = VFS.read_file(fs, "/x/y/k")
+      assert {:ok, ["y"], _} = VFS.readdir(fs, "/x")
+
+      # The source is looked at first: nothing is at "/x/new" to move.
+      assert {:error, %VFS.Error{kind: :enoent, path: "/x/new"}} =
+               VFS.rename(fs, "/x/new", "/x/y/k")
+    end
+
+    # Both a directory target and a cross-mount rename: :eisdir wins, for a
+    # directory a backend holds as for a synthetic one, so the answer for a
+    # directory does not depend on how the mounts are laid out.
+    test "a directory at either end is :eisdir even when the rename is also across mounts" do
+      {:ok, fs} = VFS.write_file(mixed_mounts(), "/a", "body")
+      {:ok, fs} = VFS.write_file(fs, "/dir/f", "f")
+      {:ok, fs} = VFS.write_file(fs, "/svc/d/f", "s")
+
+      assert {:error, %VFS.Error{kind: :eisdir, path: "/svc/d", mount: "/svc"}} =
+               VFS.rename(fs, "/a", "/svc/d")
+
+      # A mountpoint is a directory.
+      assert {:error, %VFS.Error{kind: :eisdir, path: "/svc"}} = VFS.rename(fs, "/a", "/svc")
+      assert {:error, %VFS.Error{kind: :eisdir, path: "/dir"}} = VFS.rename(fs, "/dir", "/svc/x")
+      assert {:error, %VFS.Error{kind: :eisdir, path: "/svc/d"}} = VFS.rename(fs, "/svc/d", "/x")
+
+      # A file, or nothing, at a target in another mount is still :exdev.
+      assert {:error, %VFS.Error{kind: :exdev}} = VFS.rename(fs, "/a", "/svc/d/f")
+      assert {:error, %VFS.Error{kind: :exdev}} = VFS.rename(fs, "/a", "/svc/d/new")
+      assert {:ok, "body", _} = VFS.read_file(fs, "/a")
+      assert {:ok, "s", _} = VFS.read_file(fs, "/svc/d/f")
+    end
+
+    test "a target whose ancestor is a file returns :enotdir and keeps the source" do
+      fs = VFS.Memory.new(%{"/a" => "body", "/f" => "file"})
+
+      assert {:error, %VFS.Error{kind: :enotdir, path: "/f/x"}} = VFS.rename(fs, "/a", "/f/x")
+      assert {:ok, "body", _} = VFS.read_file(fs, "/a")
+    end
+
+    test "a file moved under itself (/a to /a/b) returns :enotdir and keeps the source" do
+      fs = VFS.Memory.new(%{"/a" => "body"})
+
+      assert {:error, %VFS.Error{kind: :enotdir, path: "/a/b"}} = VFS.rename(fs, "/a", "/a/b")
+      assert {:ok, "body", _} = VFS.read_file(fs, "/a")
+    end
+
+    test "across mounts returns :exdev and changes nothing" do
+      {:ok, fs} = VFS.write_file(mixed_mounts(), "/a", "body")
+      {:ok, fs} = VFS.write_file(fs, "/svc/b", "other")
+
+      assert {:error, %VFS.Error{kind: :exdev, path: "/svc/b"}} = VFS.rename(fs, "/a", "/svc/b")
+      assert {:error, %VFS.Error{kind: :exdev}} = VFS.rename(fs, "/svc/b", "/new")
+      assert {:ok, "body", _} = VFS.read_file(fs, "/a")
+      assert {:ok, "other", _} = VFS.read_file(fs, "/svc/b")
+    end
+
+    test "to a path no mount owns returns :exdev" do
+      fs = VFS.new() |> VFS.mount("/repo", VFS.Memory.new(%{"/a" => "x"}))
+      assert {:error, %VFS.Error{kind: :exdev}} = VFS.rename(fs, "/repo/a", "/elsewhere/a")
+    end
+
+    test ":exdev carries the outermost mountpoint that owns the target, nil when none does" do
+      inner =
+        VFS.new()
+        |> VFS.mount("/svc", VFS.Test.AppService.new(%{"/a" => "s"}))
+        |> VFS.mount("/mem", VFS.Memory.new())
+
+      fs = mixed_mounts() |> VFS.mount("/n", inner)
+      {:ok, fs} = VFS.write_file(fs, "/a", "body")
+
+      assert {:error, %VFS.Error{kind: :exdev, path: "/svc/b", mount: "/svc"}} =
+               VFS.rename(fs, "/a", "/svc/b")
+
+      assert {:error, %VFS.Error{kind: :exdev, path: "/b", mount: "/"}} =
+               VFS.rename(fs, "/n/svc/a", "/b")
+
+      # Between two mounts of the nested table: the outer mountpoint, as
+      # for every other error that table reports.
+      assert {:error, %VFS.Error{kind: :exdev, path: "/n/mem/b", mount: "/n"}} =
+               VFS.rename(fs, "/n/svc/a", "/n/mem/b")
+
+      # The nested table has no mount for "/other", the outer one still owns it.
+      assert {:error, %VFS.Error{kind: :exdev, path: "/n/other/b", mount: "/n"}} =
+               VFS.rename(fs, "/n/svc/a", "/n/other/b")
+
+      rootless = VFS.new() |> VFS.mount("/repo", VFS.Memory.new(%{"/a" => "x"}))
+
+      assert {:error, %VFS.Error{kind: :exdev, path: "/elsewhere/a", mount: nil}} =
+               VFS.rename(rootless, "/repo/a", "/elsewhere/a")
+    end
+
+    # LIMIT, pinned so it cannot change silently: the same-mount check
+    # follows `%VFS{}` mount tables only. A mount table held inside any
+    # other struct is opaque to it (seeing inside would take a protocol
+    # change), so a rename between that table's mounts is carried out as a
+    # write and a remove instead of returning :exdev.
+    test "a mount table inside a wrapper struct is treated as one mount: no :exdev" do
+      table =
+        VFS.new()
+        |> VFS.mount("/", VFS.Memory.new(%{"/a" => "body"}))
+        |> VFS.mount("/svc", VFS.Test.AppService.new())
+
+      assert {:error, %VFS.Error{kind: :exdev}} = VFS.rename(table, "/a", "/svc/a")
+
+      wrapped = VFS.Test.PassThrough.new(table)
+      assert {:ok, wrapped} = VFS.rename(wrapped, "/a", "/svc/a")
+      assert {:ok, "body", wrapped} = VFS.read_file(wrapped, "/svc/a")
+      assert {false, _} = VFS.exists?(wrapped, "/a")
+
+      # Mounting the wrapper changes nothing: the outer table sees one mount.
+      outer = VFS.new() |> VFS.mount("/w", VFS.Test.PassThrough.new(table))
+      assert {:ok, outer} = VFS.rename(outer, "/w/a", "/w/svc/a")
+      assert {:ok, "body", _} = VFS.read_file(outer, "/w/svc/a")
+    end
+
+    property "adversarial inputs: any from/to gives a result tuple or the malformed-path ArgumentError" do
+      seed = %{"/a" => "x", "/d/e" => "y"}
+      table = VFS.new() |> VFS.mount("/", VFS.Memory.new(seed)) |> VFS.mount("/m", VFS.Memory.new())
+
+      path =
+        one_of([
+          member_of(["/a", "/d", "/d/e", "/m/x", "/", "a", ""]),
+          normalized_path_gen(),
+          string(:printable),
+          map(binary(), &("/" <> &1)),
+          binary(),
+          term()
+        ])
+
+      check all from <- path,
+                to <- path,
+                fs <- member_of([VFS.Memory.new(seed), table]),
+                max_runs: 150 do
+        if absolute?(from) and absolute?(to) do
+          case VFS.rename(fs, from, to) do
+            {:ok, fs} -> assert is_struct(fs)
+            {:error, %VFS.Error{kind: kind}} -> assert kind in [:enoent, :eisdir, :enotdir, :exdev]
+          end
+        else
+          # The same error the other helpers raise for the same path.
+          bad = if absolute?(from), do: to, else: from
+          expected = assert_raise ArgumentError, fn -> VFS.read_file(fs, bad) end
+          raised = assert_raise ArgumentError, fn -> VFS.rename(fs, from, to) end
+          assert raised.message == expected.message
+        end
+      end
+    end
+
+    test "within one mount of a mount table, nested tables included" do
+      inner =
+        VFS.new()
+        |> VFS.mount("/svc", VFS.Test.AppService.new(%{"/a" => "s"}))
+        |> VFS.mount("/", VFS.Memory.new())
+
+      fs = VFS.new() |> VFS.mount("/n", inner)
+
+      {:ok, fs} = VFS.rename(fs, "/n/svc/a", "/n/svc/b")
+      assert {:ok, "s", fs} = VFS.read_file(fs, "/n/svc/b")
+      assert {:error, %VFS.Error{kind: :exdev}} = VFS.rename(fs, "/n/svc/b", "/n/b")
+    end
+
+    test "on a read-only mount returns :erofs and keeps the source" do
+      fs = mixed_mounts()
+      assert {:error, %VFS.Error{kind: :erofs}} = VFS.rename(fs, "/ro/a", "/ro/b")
+      assert {:ok, "ro", _} = VFS.read_file(fs, "/ro/a")
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
   # CONTRACT: capabilities_at/2 answers for the mount that owns the path
   # ─────────────────────────────────────────────────────────────────────
   #
@@ -2892,6 +3224,86 @@ defmodule VFS.ContractsTest do
           do: b
 
     paths -- bad
+  end
+
+  defp absolute?(path), do: is_binary(path) and String.starts_with?(path, "/")
+
+  # "/x" is a directory in both only because of the mount at "/x/y".
+  defp synthetic_mounts(root?) do
+    fs = if root?, do: VFS.mount(VFS.new(), "/", VFS.Memory.new()), else: VFS.new()
+    VFS.mount(fs, "/x/y", VFS.Memory.new())
+  end
+
+  defp rename_start(:bare), do: VFS.Memory.new()
+
+  defp rename_start(mounts),
+    do: Enum.reduce(mounts, VFS.new(), &VFS.mount(&2, &1, VFS.Memory.new()))
+
+  # What a write does, on a plain map of path => bytes. `mounts` is the
+  # list of mountpoints, each a VFS.Memory, or :bare for a VFS.Memory used
+  # directly. Written from the published contract, sharing no code with
+  # the dispatcher: a mountpoint and every path above one is a directory.
+  defp model_write(model, mounts, path, bytes) do
+    cond do
+      model_directory?(model, mounts, path) -> {:error, :eisdir}
+      model_owner(mounts, path) == nil -> {:error, :enoent}
+      model_ancestor_file?(model, path) -> {:error, :enotdir}
+      true -> {:ok, Map.put(model, path, bytes)}
+    end
+  end
+
+  # rename/3's contract on the same map: the source is checked first, a
+  # rename onto itself changes nothing, a directory at the target is
+  # :eisdir whatever the mounts, then the two paths must share a mount,
+  # then the target is checked as a write would check it.
+  defp model_rename(model, mounts, from, to) do
+    case Map.fetch(model, from) do
+      {:ok, _} when from == to ->
+        {:ok, model}
+
+      {:ok, bytes} ->
+        cond do
+          model_directory?(model, mounts, to) ->
+            {:error, :eisdir}
+
+          model_owner(mounts, from) != model_owner(mounts, to) ->
+            {:error, :exdev}
+
+          true ->
+            with {:ok, model} <- model_write(model, mounts, to, bytes),
+                 do: {:ok, Map.delete(model, from)}
+        end
+
+      :error ->
+        if model_directory?(model, mounts, from), do: {:error, :eisdir}, else: {:error, :enoent}
+    end
+  end
+
+  # The longest mountpoint at or above `path`; nil when no mount owns it.
+  defp model_owner(:bare, _path), do: :bare
+
+  defp model_owner(mounts, path) do
+    mounts
+    |> Enum.filter(&model_at_or_under?(path, &1))
+    |> Enum.max_by(&byte_size/1, fn -> nil end)
+  end
+
+  defp model_at_or_under?(_path, "/"), do: true
+  defp model_at_or_under?(path, dir), do: path == dir or String.starts_with?(path, dir <> "/")
+
+  # A directory because files lie below it, or because a mount is at it
+  # or below it (the synthetic case).
+  defp model_directory?(model, mounts, path) do
+    model_dir?(model, path) or
+      (mounts != :bare and Enum.any?(mounts, &model_at_or_under?(&1, path)))
+  end
+
+  defp model_dir?(model, path) do
+    Enum.any?(Map.keys(model), &String.starts_with?(&1, path <> "/"))
+  end
+
+  defp model_ancestor_file?(model, path) do
+    Enum.any?(Map.keys(model), &String.starts_with?(path, &1 <> "/"))
   end
 
   # ── directory-index helpers ──
