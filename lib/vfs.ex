@@ -32,6 +32,53 @@ defmodule VFS do
   its success tuple. Threading it forward preserves lazy backend caches.
   See `VFS.Mountable` for the full contract.
 
+  ## Synthetic directories
+
+  A path that has a mount below it is a directory, whether or not any
+  backend has an entry there: with a mount at `/x/y`, `/x` is a
+  directory containing `y`. Every op agrees on that:
+
+      iex> fs = VFS.new() |> VFS.mount("/", VFS.Memory.new()) |> VFS.mount("/x/y", VFS.Memory.new(%{"/k" => "K"}))
+      iex> {:ok, %VFS.Stat{type: :directory}, _} = VFS.stat(fs, "/x")
+      iex> {:ok, ["y"], _} = VFS.readdir(fs, "/x")
+      iex> {:error, %VFS.Error{kind: :eisdir}} = VFS.read_file(fs, "/x")
+      iex> {:error, %VFS.Error{kind: :eisdir}} = VFS.write_file(fs, "/x", "boom")
+      iex> {:error, %VFS.Error{kind: :eexist}} = VFS.mkdir(fs, "/x")
+      iex> {:ok, _} = VFS.mkdir(fs, "/x", parents: true)
+      iex> {:error, %VFS.Error{kind: :eisdir}} = VFS.rm(fs, "/x")
+      iex> {:error, %VFS.Error{kind: :exdev}} = VFS.rm(fs, "/x", recursive: true)
+      iex> :ok
+      :ok
+
+  The mount wins over the backend above it. A *file* at `/x` in the
+  outer backend is shadowed by a mount at `/x/y`, exactly as a file at
+  `/x/y/old` would be: it is not listed by `walk/3`, not readable, and
+  not removable through the mount table until the mount is removed. A
+  real *directory* at `/x` in the outer backend merges with the
+  synthetic one (`readdir/2` lists both sets of names).
+
+  Four consequences worth knowing before relying on this:
+
+    * **A shadowed file still occupies its backend.** With a backend
+      file at `/x` and a mount at `/x/y`, `/x` stats as a directory and
+      `mkdir(fs, "/x", parents: true)` succeeds — but creating `/x/new`
+      is `:enotdir`, because the outer backend still holds a file at
+      `/x` and nothing reachable through the table can remove it. Only
+      `umount/2` of the mounts below clears it. Mount below a path the
+      outer backend holds as a file only if that is what you want.
+    * **A synthetic directory no mount covers cannot hold anything
+      else.** With a mount at `/x/y` and none at `/` or `/x`, `/x` is a
+      directory, but `write_file/4` and `mkdir/3` of `/x/new` are
+      `:enoent`, with or without `parents: true`: there is no backend
+      to put it in. Mount one at `/` or `/x` first.
+    * **The table answers before the covering mount does.** On a
+      synthetic directory under a read-only mount, `write_file/4` is
+      `:eisdir` and `rm/3` is `:eisdir` / `:exdev`, not `:erofs`.
+    * **`rm(fs, "/", recursive: true)` is `:exdev`** on any table with a
+      mount below the root. To clear a workspace, remove each mount's
+      contents: `readdir/2` the root and `rm/3` what it lists, mount by
+      mount.
+
   ## Telemetry events
 
   All under the `[:vfs, _, _]` prefix:
@@ -121,6 +168,7 @@ defmodule VFS do
 
     mp = VPath.normalize(mountpoint)
     others = Enum.reject(vfs.mounts, fn {p, _} -> p == mp end)
+    # BYTE length, not String.length/1: __synthetic_dir__/2's early exit depends on it.
     sorted = [{mp, backend} | others] |> Enum.sort_by(fn {p, _} -> -byte_size(p) end)
     %{vfs | mounts: sorted}
   end
@@ -160,6 +208,10 @@ defmodule VFS do
   `stream_read/3` directly when you need `:chunk_size`, `:byte_range`, or
   `:line_range` options.
 
+  A directory is `:eisdir`. In a mount table that includes any path
+  with a mount below it (a synthetic directory — see the moduledoc),
+  even where the backend above holds a file at that path.
+
   ## Examples
 
       iex> mem = VFS.Memory.new(%{"/hello.txt" => "hello"})
@@ -185,6 +237,10 @@ defmodule VFS do
   @doc """
   Open `path` for streaming read. See `VFS.Mountable.stream_read/3`.
 
+  A directory is `:eisdir` — in a mount table, including a synthetic
+  directory (a path with a mount below it; see the moduledoc), which
+  the table refuses without consulting any backend.
+
   ## Examples
 
       iex> mem = VFS.Memory.new(%{"/hello.txt" => "hello\\nworld\\n"})
@@ -207,6 +263,10 @@ defmodule VFS do
   Write `content` to `path`.
 
   Returns the updated filesystem state; thread it into subsequent calls.
+
+  Writing onto a directory is `:eisdir`. In a mount table, a path with
+  a mount below it is a directory too (see "Synthetic directories" in
+  the moduledoc), whatever the backend above holds there.
 
   ## Examples
 
@@ -236,6 +296,19 @@ defmodule VFS do
 
   Pass `parents: true` for `mkdir -p` behavior.
 
+  An existing directory is `:eexist`, or a success no-op with
+  `parents: true`. In a mount table, a path with a mount below it (see
+  "Synthetic directories" in the moduledoc) is an existing directory:
+  nothing is created in any backend.
+
+  A synthetic directory also counts as an existing parent: when `/x`
+  exists only because of a mount at `/x/y`, `mkdir(fs, "/x/new")`
+  succeeds without `parents: true` — provided a writable mount covers
+  `/x` to hold the new directory. Otherwise it fails as that mount, or
+  the lack of one, dictates: `:enoent` when no mount covers `/x`,
+  `:erofs` under a read-only one, and `:enotdir` when the covering
+  backend holds a *file* at `/x` (shadowed by the mount below it).
+
   ## Examples
 
       iex> mem = VFS.Memory.new()
@@ -258,7 +331,22 @@ defmodule VFS do
   @doc """
   Remove `path`.
 
-  Pass `recursive: true` to remove a directory tree.
+  Pass `recursive: true` to remove a directory tree. Without it, a
+  directory is `:eisdir`.
+
+  ## Mount tables
+
+  A removal never crosses a mount boundary. When a mount sits below
+  `path` (a synthetic directory — see the moduledoc), `recursive: true`
+  returns `:exdev` and **removes nothing**: the tree spans several
+  backends, the removal cannot be atomic, and the mounts themselves
+  cannot be removed by `rm/3` at all — reporting success would claim a
+  directory is gone while `stat/2` still finds it. Remove the contents
+  of each mount separately (and `umount/2` what should disappear).
+
+  `rm(fs, mountpoint, recursive: true)` on a mountpoint with no mount
+  below it is handed to that backend as a removal of its root: the
+  backend's contents go, the mountpoint itself remains a directory.
 
   ## Examples
 
@@ -282,6 +370,10 @@ defmodule VFS do
   @doc """
   Return whether `path` exists, plus the possibly cache-updated state.
 
+  In a mount table, a path with a mount below it (a synthetic directory
+  — see the moduledoc) exists, whether or not any backend has an entry
+  there.
+
   ## Examples
 
       iex> mem = VFS.Memory.new(%{"/note.txt" => "hi"})
@@ -294,6 +386,17 @@ defmodule VFS do
 
   @doc """
   Return metadata for `path`.
+
+  ## Mount tables
+
+  A path with a mount below it (a synthetic directory — see the
+  moduledoc) is always `{:ok, %VFS.Stat{type: :directory}, fs}`. If the
+  backend above also holds a directory there, its stat is returned.
+  Anything else the backend says is **replaced** by a synthetic stat
+  (`size: 0`, `mode: nil`, `mtime` the Unix epoch): a file there is
+  shadowed, and a backend *error* — `:eacces`, `:eio`, not only
+  `:enoent` — is not reported, because the directory exists regardless
+  of that backend. `readdir/2` does still surface such errors.
 
   ## Examples
 
@@ -313,6 +416,14 @@ defmodule VFS do
   a `Stream` for paginated or unbounded ones. Treat it as an Enumerable
   — `Enum.to_list/1` only when you know the listing is bounded,
   `Stream.take/2` when you don't. See `VFS.Mountable.readdir/2`.
+
+  In a mount table, a path with a mount below it (a synthetic directory
+  — see the moduledoc) lists the mount names beneath it, merged with the
+  backend's own entries when the backend above holds a directory there.
+  A backend that holds nothing there, or a file (`:enoent` / `:enotdir`),
+  contributes nothing; any other backend error (`:eacces`, `:eio`) is
+  returned, since answering with the mount names alone would silently
+  drop real entries.
   """
   @spec readdir(Mountable.t(), String.t()) ::
           {:ok, Enumerable.t(String.t()), Mountable.t()} | {:error, Error.t()}
@@ -369,7 +480,10 @@ defmodule VFS do
     * any other path has no capabilities at all.
 
   A path that a mount owns is answered by that mount, also when it is an
-  ancestor of a deeper mountpoint.
+  ancestor of a deeper mountpoint. Such a path is a directory the mount
+  table answers for at any level of nesting, so its answer always
+  includes `:read`, even when the owning mount (a nested mount table
+  with nothing there) has none; `:write` is never added.
 
   This is the form for inspecting the whole set. To gate one operation,
   `has_capabilities_at?/3` is the usual call:
@@ -398,17 +512,21 @@ defmodule VFS do
   def capabilities_at(impl, path), do: owner_capabilities(impl, VPath.normalize(path))
 
   defp owner_capabilities(%__MODULE__{} = vfs, path) do
-    case __resolve__(vfs, path) do
-      {:ok, _mp, sub, backend} -> owner_capabilities(backend, sub)
-      :no_mount -> unowned_capabilities(__synthetic_dir__(vfs, path))
-    end
+    owned =
+      case __resolve__(vfs, path) do
+        {:ok, _mp, sub, backend} -> owner_capabilities(backend, sub)
+        :no_mount -> MapSet.new()
+      end
+
+    # The table itself lists and stats a synthetic directory, whatever
+    # the owning mount has there (a nested table may have nothing). It
+    # is never written, so only `:read` is added. `Enum.into/2` and not
+    # `MapSet.put/2`: Dialyzer reports `MapSet.put(owned, :read)` here
+    # as `call_without_opaque`.
+    if __synthetic_dir__(vfs, path), do: Enum.into([:read], owned), else: owned
   end
 
   defp owner_capabilities(impl, _path), do: Mountable.capabilities(impl)
-
-  # A synthetic directory can be listed and stat'ed but never written.
-  defp unowned_capabilities(true), do: MapSet.new([:read])
-  defp unowned_capabilities(false), do: MapSet.new()
 
   @doc """
   Return whether the backend that owns `path` has every capability asked
@@ -490,6 +608,13 @@ defmodule VFS do
   Lazily walk the tree under `root`. Emits `{path, %VFS.Stat{}}` tuples.
   Telemetry: `[:vfs, :walk, :start | :stop]` (terminal — emitted on
   enumeration completion).
+
+  A mount table walks every mount at or below `root` and emits exactly
+  the paths `read_file/2` can reach: an entry another mount covers is
+  dropped, and so is a backend file at a path with a mount below it (a
+  synthetic directory — see the moduledoc), which `stat/2` calls a
+  directory. Synthetic directories themselves are not emitted, even
+  with `include_dirs: true`.
 
   ## Examples
 
@@ -804,11 +929,33 @@ defmodule VFS do
     %{vfs | mounts: Enum.map(mounts, &if(elem(&1, 0) == mp, do: {mp, new_backend}, else: &1))}
   end
 
+  # A path is a synthetic directory when a mount sits strictly below it.
+  #
+  # This runs on every dispatched read and mutation, so it leans on the
+  # `mount/3` invariant that mounts are sorted longest-first: a mount
+  # below `path` is strictly longer than `path`, so the scan stops at
+  # the first mount that is not. For the common case — a path at least
+  # as long as every mountpoint — that is one `byte_size/1` comparison
+  # and no allocation.
   @doc false
   @spec __synthetic_dir__(t(), VPath.t()) :: boolean
   def __synthetic_dir__(%__MODULE__{mounts: mounts}, path) do
-    prefix = if path == "/", do: "/", else: path <> "/"
-    Enum.any?(mounts, fn {mp, _} -> mp != path and String.starts_with?(mp, prefix) end)
+    mount_below?(mounts, path, byte_size(path))
+  end
+
+  defp mount_below?([{mp, _} | rest], path, size) when byte_size(mp) > size do
+    below?(mp, path, size) or mount_below?(rest, path, size)
+  end
+
+  defp mount_below?(_mounts, _path, _size), do: false
+
+  # Every other mountpoint is below the root.
+  defp below?(_mp, "/", _size), do: true
+
+  # The byte after the shared prefix must be a separator: `/xy/z` is
+  # not below `/x`.
+  defp below?(mp, path, size) do
+    :binary.at(mp, size) == ?/ and String.starts_with?(mp, path)
   end
 
   @doc false
@@ -1102,24 +1249,32 @@ defimpl VFS.Mountable, for: VFS do
     end
   end
 
+  # A synthetic directory is a directory whatever the backend above it
+  # holds at that path: a backend *directory* there is the same
+  # directory (its stat is the more informative one, so it wins), but a
+  # backend file — or a backend error — must not turn a path with
+  # mounts below it into a non-directory. See "Synthetic directories"
+  # in the VFS moduledoc.
+
   def stat(%VFS{} = vfs, path) do
     p = VFS.Path.normalize(path)
 
     case VFS.__resolve__(vfs, p) do
       {:ok, mp, sub, backend} ->
         case VFS.Mountable.stat(backend, sub) do
-          {:ok, stat, new_backend} ->
+          {:ok, %Stat{type: :directory} = stat, new_backend} ->
             {:ok, stat, VFS.__put_mount__(vfs, mp, new_backend)}
 
-          {:error, %Error{kind: :enoent}} ->
+          {:ok, stat, new_backend} ->
+            stat = if VFS.__synthetic_dir__(vfs, p), do: synthetic_dir_stat(), else: stat
+            {:ok, stat, VFS.__put_mount__(vfs, mp, new_backend)}
+
+          {:error, %Error{} = err} ->
             if VFS.__synthetic_dir__(vfs, p) do
               {:ok, synthetic_dir_stat(), vfs}
             else
-              {:error, Error.new(:enoent, path: p, mount: mp)}
+              {:error, err |> Error.put_path(p) |> Error.put_mount(mp)}
             end
-
-          {:error, %Error{} = err} ->
-            {:error, err |> Error.put_path(p) |> Error.put_mount(mp)}
         end
 
       :no_mount ->
@@ -1141,7 +1296,9 @@ defimpl VFS.Mountable, for: VFS do
           {:ok, names, new_backend} ->
             {:ok, merge_entries(names, synthetic), VFS.__put_mount__(vfs, mp, new_backend)}
 
-          {:error, %Error{kind: :enoent}} when synthetic != [] ->
+          # :enotdir is the backend holding a file here. It is shadowed
+          # by the mounts below, like any other path a mount covers.
+          {:error, %Error{kind: kind}} when kind in [:enoent, :enotdir] and synthetic != [] ->
             {:ok, Enum.sort(synthetic), vfs}
 
           {:error, %Error{} = err} ->
@@ -1156,7 +1313,24 @@ defimpl VFS.Mountable, for: VFS do
   end
 
   def stream_read(%VFS{} = vfs, path, opts) do
-    delegate_resolve(vfs, path, :stream_read, [opts])
+    p = VFS.Path.normalize(path)
+
+    case route(vfs, p) do
+      {:ok, mp, sub, backend} ->
+        case VFS.Mountable.stream_read(backend, sub, opts) do
+          {:ok, stream, new_backend} ->
+            {:ok, stream, VFS.__put_mount__(vfs, mp, new_backend)}
+
+          {:error, %Error{} = err} ->
+            {:error, err |> Error.put_path(p) |> Error.put_mount(mp)}
+        end
+
+      {:synthetic, mp} ->
+        {:error, Error.new(:eisdir, path: p, mount: mp)}
+
+      :no_mount ->
+        {:error, Error.new(:enoent, path: p)}
+    end
   end
 
   def walk(%VFS{} = vfs, root, opts) do
@@ -1187,15 +1361,52 @@ defimpl VFS.Mountable, for: VFS do
   end
 
   def write_file(%VFS{} = vfs, path, content, opts) do
-    delegate_mutation(vfs, path, :write_file, [content, opts])
+    p = VFS.Path.normalize(path)
+
+    case route(vfs, p) do
+      {:ok, mp, sub, backend} ->
+        backend |> VFS.Mountable.write_file(sub, content, opts) |> mutated(vfs, p, mp)
+
+      {:synthetic, mp} ->
+        {:error, Error.new(:eisdir, path: p, mount: mp)}
+
+      :no_mount ->
+        {:error, Error.new(:enoent, path: p)}
+    end
   end
 
   def mkdir(%VFS{} = vfs, path, opts) do
-    delegate_mutation(vfs, path, :mkdir, [opts])
+    p = VFS.Path.normalize(path)
+
+    case route(vfs, p) do
+      {:ok, mp, sub, backend} ->
+        backend |> mkdir_in(sub, opts, vfs, p) |> mutated(vfs, p, mp)
+
+      # The directory already exists; there is nothing to create and no
+      # backend to create it in.
+      {:synthetic, mp} ->
+        if Keyword.get(opts, :parents, false),
+          do: {:ok, vfs},
+          else: {:error, Error.new(:eexist, path: p, mount: mp)}
+
+      :no_mount ->
+        {:error, Error.new(:enoent, path: p)}
+    end
   end
 
   def rm(%VFS{} = vfs, path, opts) do
-    delegate_mutation(vfs, path, :rm, [opts])
+    p = VFS.Path.normalize(path)
+
+    case route(vfs, p) do
+      {:ok, mp, sub, backend} ->
+        backend |> VFS.Mountable.rm(sub, opts) |> mutated(vfs, p, mp)
+
+      {:synthetic, mp} ->
+        {:error, rm_synthetic_error(p, mp, Keyword.get(opts, :recursive, false))}
+
+      :no_mount ->
+        {:error, Error.new(:enoent, path: p)}
+    end
   end
 
   def capabilities(%VFS{mounts: []}), do: MapSet.new()
@@ -1241,47 +1452,84 @@ defimpl VFS.Mountable, for: VFS do
       full = VFS.Path.join(mp, VFS.__strip_leading__(sub_path))
 
       case VFS.__resolve__(vfs, full) do
-        {:ok, ^mp, _resolved_sub, _backend} -> [{full, stat}]
+        {:ok, ^mp, _resolved_sub, _backend} ->
+          if shadowed_by_synthetic_dir?(vfs, full, stat), do: [], else: [{full, stat}]
+
         # Resolves to a different mount → shadowed; drop.
         # Resolves to :no_mount can't happen here since `mp` covers it.
-        _ -> []
+        _ ->
+          []
       end
     end)
   end
 
-  defp delegate_resolve(%VFS{} = vfs, path, op, extra_args) do
-    p = VFS.Path.normalize(path)
+  # A non-directory entry at a path with mounts below it (a backend file
+  # at `/x` under a mount at `/x/y`) is the other shadowing case: stat
+  # and stream_read call `/x` a directory, so walk must not list a file.
+  defp shadowed_by_synthetic_dir?(_vfs, _full, %Stat{type: :directory}), do: false
+  defp shadowed_by_synthetic_dir?(vfs, full, _stat), do: VFS.__synthetic_dir__(vfs, full)
 
-    case VFS.__resolve__(vfs, p) do
-      {:ok, mp, sub, backend} ->
-        case apply(VFS.Mountable, op, [backend, sub | extra_args]) do
-          {:ok, payload, new_backend} ->
-            {:ok, payload, VFS.__put_mount__(vfs, mp, new_backend)}
+  # Routing for the ops that treat a path as a file or mutate it. A
+  # synthetic directory is answered by the mount table itself and never
+  # reaches a backend: the backend that longest-prefix routing picks
+  # knows nothing about the mounts below the path, and would read,
+  # overwrite or remove whatever it happens to hold there.
+  #
+  # `{:synthetic, mp}` carries the mount that would have handled the
+  # path (nil when none covers it), for the error's `:mount`.
+  defp route(%VFS{} = vfs, p) do
+    resolved = VFS.__resolve__(vfs, p)
 
-          {:error, %Error{} = err} ->
-            {:error, err |> Error.put_path(p) |> Error.put_mount(mp)}
-        end
+    if VFS.__synthetic_dir__(vfs, p),
+      do: {:synthetic, resolved_mount(resolved)},
+      else: resolved
+  end
 
-      :no_mount ->
-        {:error, Error.new(:enoent, path: p)}
+  defp resolved_mount({:ok, mp, _sub, _backend}), do: mp
+  defp resolved_mount(:no_mount), do: nil
+
+  defp mutated({:ok, new_backend}, vfs, _p, mp), do: {:ok, VFS.__put_mount__(vfs, mp, new_backend)}
+
+  defp mutated({:error, %Error{} = err}, _vfs, p, mp),
+    do: {:error, err |> Error.put_path(p) |> Error.put_mount(mp)}
+
+  # A backend answers :enoent when the parent directory is missing *in
+  # that backend*. If the parent is a synthetic directory it exists in
+  # the user's namespace, so the plain mkdir must succeed: realize the
+  # parent chain in the backend. Checked only on the failure path, so a
+  # successful mkdir pays nothing for it.
+  #
+  # `:parents` is prepended, not `Keyword.put`: the first entry wins for
+  # `Keyword.get/3`, and `opts` the backend has just accepted may be a
+  # list that is not a keyword list, which `Keyword.put/3` raises on.
+  defp mkdir_in(backend, sub, opts, vfs, p) do
+    case VFS.Mountable.mkdir(backend, sub, opts) do
+      {:error, %Error{kind: :enoent}} = missing_parent ->
+        if VFS.__synthetic_dir__(vfs, VFS.Path.dirname(p)),
+          do: VFS.Mountable.mkdir(backend, sub, [{:parents, true} | opts]),
+          else: missing_parent
+
+      result ->
+        result
     end
   end
 
-  defp delegate_mutation(%VFS{} = vfs, path, op, extra_args) do
-    p = VFS.Path.normalize(path)
+  # The mounts below `p` cannot be removed by rm, and emptying several
+  # backends is not atomic. Refuse outright rather than report success
+  # for a directory that would still exist. See `VFS.rm/3`.
+  #
+  # `recursive?` is whatever the caller put under `:recursive`, read by
+  # truthiness as `VFS.Memory` reads it — opts come from tool calls.
+  defp rm_synthetic_error(p, mp, recursive?) when recursive? in [false, nil],
+    do: Error.new(:eisdir, path: p, mount: mp)
 
-    case VFS.__resolve__(vfs, p) do
-      {:ok, mp, sub, backend} ->
-        case apply(VFS.Mountable, op, [backend, sub | extra_args]) do
-          {:ok, new_backend} ->
-            {:ok, VFS.__put_mount__(vfs, mp, new_backend)}
-
-          {:error, %Error{} = err} ->
-            {:error, err |> Error.put_path(p) |> Error.put_mount(mp)}
-        end
-
-      :no_mount ->
-        {:error, Error.new(:enoent, path: p)}
-    end
+  defp rm_synthetic_error(p, mp, _truthy) do
+    Error.new(:exdev,
+      path: p,
+      mount: mp,
+      message:
+        ":exdev at #{p}: a mount sits below this path; rm will not cross a mount boundary. " <>
+          "Remove each mount's contents separately."
+    )
   end
 end
