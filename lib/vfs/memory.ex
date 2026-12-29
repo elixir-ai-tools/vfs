@@ -47,6 +47,9 @@ defmodule VFS.Memory do
       the crash to the first `stat`/`read`.
     * Every path must be absolute (start with `/`). The message shows
       the offending path.
+
+  The messages name paths and describe the shape of what was given;
+  they never include file contents, and long paths are truncated.
     * The literal `"/"` cannot be a file (root is always a directory).
     * No two paths can be in a strict path-segment-prefix relationship
       (e.g. `%{"/a" => "...", "/a/b" => "..."}` is rejected — `/a`
@@ -69,10 +72,10 @@ defmodule VFS.Memory do
       "hi"
 
       iex> VFS.Memory.new(%{"/a" => "f", "/a/b" => "c"})
-      ** (ArgumentError) VFS.Memory seed has conflicting paths: "/a" is a file but "/a/b" places a child under it. A path cannot be both a file and a directory.
+      ** (ArgumentError) VFS.Memory.new/1 seed has conflicting paths: "/a" is a file but "/a/b" places a child under it. A path cannot be both a file and a directory.
 
       iex> VFS.Memory.new([{"/a.txt", "hi"}])
-      ** (ArgumentError) VFS.Memory.new/1 expects a map of absolute paths to binary contents, e.g. %{"/notes.txt" => "hello"}, got: [{"/a.txt", "hi"}]. Convert a list of {path, contents} pairs with Map.new/1.
+      ** (ArgumentError) VFS.Memory.new/1 expects a map of absolute paths to binary contents, e.g. %{"/notes.txt" => "hello"}, got: a list of length 1 whose elements look like {path, contents} pairs. Convert a list of {path, contents} pairs with Map.new/1.
 
       iex> VFS.Memory.new(%{"notes.txt" => "hi"})
       ** (ArgumentError) VFS.Memory.new/1 seed paths must be absolute (start with `/`), got: "notes.txt"
@@ -111,34 +114,33 @@ defmodule VFS.Memory do
 
   def new(other), do: raise(ArgumentError, expected_map_message(other))
 
+  # Every message below goes through `VFS.__describe__/1` (shape only)
+  # or `VFS.__show__/1` (paths, hard-capped): seed values are file
+  # contents and must never be echoed into an error message.
   defp expected_map_message(given) do
     "VFS.Memory.new/1 expects a map of absolute paths to binary contents, " <>
-      "e.g. %{\"/notes.txt\" => \"hello\"}, got: #{show(given)}"
+      "e.g. %{\"/notes.txt\" => \"hello\"}, got: #{VFS.__describe__(given)}"
   end
-
-  # These messages reach end users of downstream packages, and the
-  # argument can be an arbitrarily large seed — keep the echo short.
-  defp show(term), do: inspect(term, limit: 5, printable_limit: 100)
 
   # Seeds come from external sources (config files, DB dumps,
   # LLM-generated tool calls); a non-binary key or value must fail here
   # with a clear message, not as a FunctionClauseError at first read.
   defp validate_entry!(path, _content) when not is_binary(path) do
     raise ArgumentError,
-          "VFS.Memory seed keys must be path binaries, got: #{inspect(path)}"
+          "VFS.Memory.new/1 seed keys must be path binaries, got: #{VFS.__describe__(path)}"
   end
 
   defp validate_entry!(path, content) when not is_binary(content) do
     raise ArgumentError,
-          "VFS.Memory seed value for #{inspect(path)} must be a binary, " <>
-            "got: #{inspect(content)}"
+          "VFS.Memory.new/1 seed value for #{VFS.__show__(path)} must be a binary, " <>
+            "got: #{VFS.__describe__(content)}"
   end
 
   defp validate_entry!("/" <> _, _content), do: :ok
 
   defp validate_entry!(path, _content) do
     raise ArgumentError,
-          "VFS.Memory.new/1 seed paths must be absolute (start with `/`), got: #{show(path)}"
+          "VFS.Memory.new/1 seed paths must be absolute (start with `/`), got: #{VFS.__show__(path)}"
   end
 
   # Reject seeds that would produce contradictory state.
@@ -150,7 +152,7 @@ defmodule VFS.Memory do
   defp validate_seed!(normalized) do
     if Map.has_key?(normalized, "/") do
       raise ArgumentError,
-            "VFS.Memory seed cannot contain \"/\" as a file — root is always a directory."
+            "VFS.Memory.new/1 seed cannot contain \"/\" as a file — root is always a directory."
     end
 
     paths = Map.keys(normalized)
@@ -161,8 +163,8 @@ defmodule VFS.Memory do
       Enum.each(paths, fn child ->
         if child != parent and String.starts_with?(child, prefix) do
           raise ArgumentError,
-                "VFS.Memory seed has conflicting paths: #{inspect(parent)} is a file but " <>
-                  "#{inspect(child)} places a child under it. A path cannot be both a file " <>
+                "VFS.Memory.new/1 seed has conflicting paths: #{VFS.__show__(parent)} is a file " <>
+                  "but #{VFS.__show__(child)} places a child under it. A path cannot be both a file " <>
                   "and a directory."
         end
       end)

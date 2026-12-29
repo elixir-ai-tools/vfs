@@ -19,35 +19,53 @@ defmodule VFS.MemoryTest do
   end
 
   describe "VFS.Memory.new/1 argument errors" do
-    test "a list of pairs says a map is expected, shows the list, and suggests Map.new/1" do
+    @expects "VFS.Memory.new/1 expects a map of absolute paths to binary contents, " <>
+               "e.g. %{\"/notes.txt\" => \"hello\"}, got: "
+
+    test "a list of pairs says a map is expected, describes the list, and suggests Map.new/1" do
       error = assert_raise ArgumentError, fn -> VFS.Memory.new([{"/n", "x"}]) end
 
       assert error.message ==
-               "VFS.Memory.new/1 expects a map of absolute paths to binary contents, " <>
-                 "e.g. %{\"/notes.txt\" => \"hello\"}, got: [{\"/n\", \"x\"}]. " <>
+               @expects <>
+                 "a list of length 1 whose elements look like {path, contents} pairs. " <>
                  "Convert a list of {path, contents} pairs with Map.new/1."
     end
 
-    test "a keyword list gets the same list hint" do
-      error = assert_raise ArgumentError, fn -> VFS.Memory.new(a: "x") end
-      assert error.message =~ ~s(got: [a: "x"]. Convert a list)
-    end
-
-    test "nil, a binary and an atom say a map is expected and show the value" do
-      for {value, shown} <- [{nil, "nil"}, {"/a.txt", ~s("/a.txt")}, {:files, ":files"}] do
-        error = assert_raise ArgumentError, fn -> VFS.Memory.new(value) end
+    test "other lists get the same hint without the pairs remark" do
+      for {list, shown} <- [
+            {[a: "x"], "a list of length 1"},
+            {[], "an empty list"},
+            {[{"/a", "x"}, :b, 3], "a list of length 3"},
+            {[{"/a", "x"} | :tail], "an improper list"}
+          ] do
+        error = assert_raise ArgumentError, fn -> VFS.Memory.new(list) end
 
         assert error.message ==
-                 "VFS.Memory.new/1 expects a map of absolute paths to binary contents, " <>
-                   "e.g. %{\"/notes.txt\" => \"hello\"}, got: #{shown}"
+                 @expects <> shown <> ". Convert a list of {path, contents} pairs with Map.new/1."
       end
     end
 
-    test "a struct is refused instead of silently yielding an empty backend" do
-      for struct <- [MapSet.new([{"/a", "x"}]), 1..3, %URI{}] do
-        error = assert_raise ArgumentError, fn -> VFS.Memory.new(struct) end
-        assert error.message =~ "VFS.Memory.new/1 expects a map of absolute paths"
-        assert error.message =~ "got: "
+    test "every other kind of term is described by shape, never by content" do
+      for {value, shown} <- [
+            {nil, "nil"},
+            {:files, ":files"},
+            {true, "true"},
+            {"/a.txt", "a binary of byte_size 6"},
+            {<<1::3>>, "a bitstring of bit_size 3"},
+            {42, "an integer"},
+            {4.2, "a float"},
+            {{"/a", "x"}, "a tuple of size 2"},
+            {fn -> :ok end, "a function"},
+            {self(), "a pid"},
+            {make_ref(), "a reference"},
+            {hd(Port.list()), "a port"},
+            {1..3, "a %Range{} struct"},
+            {MapSet.new([{"/a", "x"}]), "a %MapSet{} struct"},
+            {Stream.map([{"/a", "x"}], & &1), "a %Stream{} struct"},
+            {%URI{}, "a %URI{} struct"}
+          ] do
+        error = assert_raise ArgumentError, fn -> VFS.Memory.new(value) end
+        assert error.message == @expects <> shown
       end
     end
 
@@ -64,19 +82,69 @@ defmodule VFS.MemoryTest do
       assert error.message =~ ~s|must be absolute (start with `/`), got: ""|
     end
 
-    test "a non-binary seed path keeps its existing message" do
+    test "a non-binary seed path is described" do
       error = assert_raise ArgumentError, fn -> VFS.Memory.new(%{:notes => "x"}) end
-      assert error.message == "VFS.Memory seed keys must be path binaries, got: :notes"
+      assert error.message == "VFS.Memory.new/1 seed keys must be path binaries, got: :notes"
+
+      error = assert_raise ArgumentError, fn -> VFS.Memory.new(%{{"/a", "b"} => "x"}) end
+
+      assert error.message ==
+               "VFS.Memory.new/1 seed keys must be path binaries, got: a tuple of size 2"
     end
 
-    test "a huge argument does not produce a huge message" do
-      huge = for i <- 1..10_000, do: {"/file-#{i}", String.duplicate("x", 10_000)}
-      error = assert_raise ArgumentError, fn -> VFS.Memory.new(huge) end
-      assert byte_size(error.message) < 2_000
+    test "a non-binary seed value names the path and the value's shape, not its content" do
+      error = assert_raise ArgumentError, fn -> VFS.Memory.new(%{"/.env" => ["KEY=secret"]}) end
 
-      long_path = String.duplicate("p", 100_000)
-      error = assert_raise ArgumentError, fn -> VFS.Memory.new(%{long_path => "x"}) end
-      assert byte_size(error.message) < 2_000
+      assert error.message ==
+               "VFS.Memory.new/1 seed value for \"/.env\" must be a binary, " <>
+                 "got: a list of length 1"
+
+      error = assert_raise ArgumentError, fn -> VFS.Memory.new(%{"/a" => %{"b" => "c"}}) end
+      assert error.message =~ ~s|must be a binary, got: a plain map of size 1 with keys "b"|
+    end
+
+    test "root as a file and conflicting paths use the same prefix" do
+      error = assert_raise ArgumentError, fn -> VFS.Memory.new(%{"/" => "x"}) end
+
+      assert error.message ==
+               "VFS.Memory.new/1 seed cannot contain \"/\" as a file — root is always a directory."
+
+      error = assert_raise ArgumentError, fn -> VFS.Memory.new(%{"/a" => "f", "/a/b" => "c"}) end
+
+      assert error.message ==
+               "VFS.Memory.new/1 seed has conflicting paths: \"/a\" is a file but \"/a/b\" " <>
+                 "places a child under it. A path cannot be both a file and a directory."
+    end
+
+    test "a long path is cut at a fixed size without splitting a UTF-8 character" do
+      # 4-byte characters at every alignment relative to the cut.
+      for pad <- 0..3 do
+        path = String.duplicate("a", pad) <> String.duplicate("😀", 500)
+        error = assert_raise ArgumentError, fn -> VFS.Memory.new(%{path => "x"}) end
+        assert String.valid?(error.message)
+        assert String.ends_with?(error.message, "...")
+        assert byte_size(error.message) < 500
+      end
+    end
+
+    test "a path that renders to exactly the size limit is shown whole" do
+      # 100 characters (inspect's printable limit) rendering to 300 bytes
+      # with the quotes: the largest path that must not be cut.
+      path = String.duplicate("日", 99) <> "a"
+      assert byte_size(inspect(path)) == 300
+
+      error = assert_raise ArgumentError, fn -> VFS.Memory.new(%{path => "x"}) end
+      assert String.ends_with?(error.message, "got: " <> inspect(path))
+
+      one_byte_over = String.duplicate("日", 99) <> "é"
+      error = assert_raise ArgumentError, fn -> VFS.Memory.new(%{one_byte_over => "x"}) end
+      assert String.ends_with?(error.message, String.duplicate("日", 99) <> "é...")
+    end
+
+    test "the reviewer's repro: a 5 MB non-binary value gives a short message" do
+      seed = %{"/a" => List.duplicate(String.duplicate("s", 100_000), 50)}
+      error = assert_raise ArgumentError, fn -> VFS.Memory.new(seed) end
+      assert byte_size(error.message) < 200
     end
   end
 

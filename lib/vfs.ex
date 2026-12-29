@@ -82,7 +82,9 @@ defmodule VFS do
 
   Raises `ArgumentError` if `backend` is not a filesystem — a struct
   that implements `VFS.Mountable`. A plain map of files is not one;
-  build a filesystem from it with `VFS.Memory.new/1` first.
+  build a filesystem from it with `VFS.Memory.new/1` first. The message
+  describes the rejected argument's shape (and a few map keys); it
+  never includes file contents.
 
   ## Examples
 
@@ -92,7 +94,7 @@ defmodule VFS do
       :ok
 
       iex> VFS.mount(VFS.new(), "/data", %{"/a.txt" => "x"})
-      ** (ArgumentError) VFS.mount/3 expects a filesystem (a struct that implements VFS.Mountable) as its third argument, got a plain map: %{"/a.txt" => "x"}. To mount a map of files, build a filesystem from it with VFS.Memory.new/1.
+      ** (ArgumentError) VFS.mount/3 expects a filesystem (a struct that implements VFS.Mountable) as its third argument, got: a plain map of size 1 with keys "/a.txt". To mount a map of files, build a filesystem from it with VFS.Memory.new/1.
   """
   @spec mount(t(), String.t(), Mountable.t()) :: t()
   def mount(%__MODULE__{} = vfs, mountpoint, backend) do
@@ -110,19 +112,16 @@ defmodule VFS do
   defp assert_filesystem!(backend) when is_map(backend) do
     raise ArgumentError,
           "VFS.mount/3 expects a filesystem (a struct that implements VFS.Mountable) " <>
-            "as its third argument, got a plain map: #{show(backend)}. " <>
+            "as its third argument, got: #{__describe__(backend)}. " <>
             "To mount a map of files, build a filesystem from it with VFS.Memory.new/1."
   end
 
   defp assert_filesystem!(backend) do
     raise ArgumentError,
           "VFS.mount/3 expects a filesystem (a struct that implements VFS.Mountable, " <>
-            "such as VFS.Memory.new/1 returns) as its third argument, got: #{show(backend)}"
+            "such as VFS.Memory.new/1 returns) as its third argument, " <>
+            "got: #{__describe__(backend)}"
   end
-
-  # The argument can be an arbitrarily large map of file contents, and
-  # the message reaches end users of downstream packages — keep it short.
-  defp show(term), do: inspect(term, limit: 5, printable_limit: 100)
 
   @doc """
   Remove the mount at `mountpoint`. No-op if no such mount.
@@ -486,6 +485,90 @@ defmodule VFS do
       end
     )
   end
+
+  # ── internal: rendering rejected arguments in error messages ─────────────
+  #
+  # Argument-error messages reach end users of downstream packages (and
+  # their logs), and the rejected argument is typically a seed: a map or
+  # list of file CONTENTS. Two rules follow, shared with `VFS.Memory`:
+  #
+  #   * `__describe__/1` reports a term's shape — never its content.
+  #     Only atoms and the binary keys of a map (paths) are rendered.
+  #   * `__show__/1` renders a path (or atom) and hard-caps the result,
+  #     so the bound does not rest on `inspect/2` limits being honoured.
+
+  @max_shown_bytes 300
+  @sampled_keys 3
+
+  @doc false
+  @spec __show__(binary | atom) :: String.t()
+  def __show__(term) when is_binary(term) or is_atom(term) do
+    term |> inspect(limit: 100, printable_limit: 100) |> cap()
+  end
+
+  defp cap(text) when byte_size(text) <= @max_shown_bytes, do: text
+
+  defp cap(text) do
+    # A byte-offset cut can land inside a multi-byte character; keep
+    # only the valid prefix so the message is always valid UTF-8.
+    case :unicode.characters_to_binary(binary_part(text, 0, @max_shown_bytes)) do
+      {_incomplete_or_error, valid, _rest} -> valid <> "..."
+      whole -> whole <> "..."
+    end
+  end
+
+  @doc false
+  @spec __describe__(term) :: String.t()
+  def __describe__(term) when is_atom(term), do: __show__(term)
+  def __describe__(term) when is_binary(term), do: "a binary of byte_size #{byte_size(term)}"
+  def __describe__(term) when is_bitstring(term), do: "a bitstring of bit_size #{bit_size(term)}"
+  def __describe__(term) when is_integer(term), do: "an integer"
+  def __describe__(term) when is_float(term), do: "a float"
+  def __describe__(term) when is_tuple(term), do: "a tuple of size #{tuple_size(term)}"
+  def __describe__(term) when is_function(term), do: "a function"
+  def __describe__(term) when is_pid(term), do: "a pid"
+  def __describe__(term) when is_reference(term), do: "a reference"
+  def __describe__(term) when is_port(term), do: "a port"
+  def __describe__(%mod{}), do: "a %#{__show__(mod)}{} struct"
+  def __describe__(map) when map_size(map) == 0, do: "an empty plain map"
+
+  def __describe__(map) when is_map(map) do
+    keys = map |> :maps.iterator() |> sample_keys(@sampled_keys) |> Enum.map_join(", ", &key/1)
+    more = if map_size(map) > @sampled_keys, do: ", ...", else: ""
+    "a plain map of size #{map_size(map)} with keys #{keys}#{more}"
+  end
+
+  def __describe__(list), do: list_shape(list, 0, true)
+
+  # An iterator, not `Map.keys/1`: the map can hold millions of entries
+  # and only the first few are shown.
+  defp sample_keys(_iterator, 0), do: []
+
+  defp sample_keys(iterator, n) do
+    case :maps.next(iterator) do
+      {key, _value, next} -> [key | sample_keys(next, n - 1)]
+      :none -> []
+    end
+  end
+
+  # A map used as a key is not expanded: nested maps-as-keys would
+  # otherwise fan out without bound.
+  defp key(key) when is_binary(key), do: __show__(key)
+  defp key(key) when is_map(key) and not is_struct(key), do: "a plain map"
+  defp key(key), do: __describe__(key)
+
+  # One pass, and safe on improper lists (`length/1` raises on those).
+  defp list_shape([{path, _contents} | rest], n, pairs?) when is_binary(path),
+    do: list_shape(rest, n + 1, pairs?)
+
+  defp list_shape([_ | rest], n, _pairs?), do: list_shape(rest, n + 1, false)
+  defp list_shape([], 0, _pairs?), do: "an empty list"
+
+  defp list_shape([], n, true),
+    do: "a list of length #{n} whose elements look like {path, contents} pairs"
+
+  defp list_shape([], n, false), do: "a list of length #{n}"
+  defp list_shape(_improper_tail, _n, _pairs?), do: "an improper list"
 
   # ── helpers used by the defimpl below ────────────────────────────────────
 

@@ -68,14 +68,39 @@ defmodule VFSTest do
 
       assert error.message ==
                "VFS.mount/3 expects a filesystem (a struct that implements VFS.Mountable) " <>
-                 "as its third argument, got a plain map: %{\"/a.txt\" => \"x\"}. " <>
+                 "as its third argument, got: a plain map of size 1 with keys \"/a.txt\". " <>
                  "To mount a map of files, build a filesystem from it with VFS.Memory.new/1."
     end
 
-    test "a list, a binary, an atom and nil say a filesystem is expected and show the value" do
+    test "a plain map shows a sample of its keys and never its values" do
+      files = Map.new(1..5, &{"/file-#{&1}", "CONTENTS-#{&1}"})
+      error = assert_raise ArgumentError, fn -> VFS.mount(VFS.new(), "/data", files) end
+
+      assert error.message =~
+               ~s|got: a plain map of size 5 with keys "/file-1", "/file-2", "/file-3", ...|
+
+      refute error.message =~ "CONTENTS"
+
+      three = %{"/a" => "1", "/b" => "2", "/c" => "3"}
+      error = assert_raise ArgumentError, fn -> VFS.mount(VFS.new(), "/data", three) end
+      assert error.message =~ ~s|got: a plain map of size 3 with keys "/a", "/b", "/c". To mount|
+
+      four = Map.put(three, "/d", "4")
+      error = assert_raise ArgumentError, fn -> VFS.mount(VFS.new(), "/data", four) end
+      assert error.message =~ ~s|of size 4 with keys "/a", "/b", "/c", .... To mount|
+
+      error = assert_raise ArgumentError, fn -> VFS.mount(VFS.new(), "/data", %{}) end
+      assert error.message =~ "got: an empty plain map. To mount"
+
+      error = assert_raise ArgumentError, fn -> VFS.mount(VFS.new(), "/data", %{{1, 2} => 3}) end
+      assert error.message =~ "got: a plain map of size 1 with keys a tuple of size 2. To mount"
+    end
+
+    test "a list, a binary, an atom and nil say a filesystem is expected and describe the value" do
       for {value, shown} <- [
-            {[{"/a.txt", "x"}], ~s([{"/a.txt", "x"}])},
-            {"/a.txt", ~s("/a.txt")},
+            {[{"/a.txt", "x"}],
+             "a list of length 1 whose elements look like {path, contents} pairs"},
+            {"/a.txt", "a binary of byte_size 6"},
             {:memory, ":memory"},
             {nil, "nil"}
           ] do
