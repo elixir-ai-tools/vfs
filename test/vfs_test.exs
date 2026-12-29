@@ -482,6 +482,61 @@ defmodule VFSTest do
     end
   end
 
+  # contents/2 and diff/3 are compositions of walk + stream_read, so they
+  # see the namespace the mount table presents: a backend file shadowed
+  # by a mount below it is not part of it.
+  describe "synthetic directories: contents/2 and diff/3 over a shadowed file" do
+    setup do
+      unmounted = VFS.new() |> VFS.mount("/", VFS.Memory.new(%{"/x" => "shadowed", "/a" => "A"}))
+      mounted = VFS.mount(unmounted, "/x/y", VFS.Memory.new(%{"/k" => "K"}))
+      %{unmounted: unmounted, mounted: mounted}
+    end
+
+    test "contents/2 omits the shadowed file, and has it again after umount",
+         %{unmounted: unmounted, mounted: mounted} do
+      assert {:ok, contents, _} = VFS.contents(mounted)
+      assert contents == %{"/a" => "A", "/x/y/k" => "K"}
+
+      assert {:ok, contents, _} = mounted |> VFS.umount("/x/y") |> VFS.contents()
+      assert contents == %{"/a" => "A", "/x" => "shadowed"}
+      assert {:ok, ^contents, _} = VFS.contents(unmounted)
+    end
+
+    test "diff/3 reports the shadowed file removed and the mount's files added, and the mirror",
+         %{unmounted: unmounted, mounted: mounted} do
+      assert {:ok, diff, _} = VFS.diff(unmounted, mounted)
+      assert diff == %{added: %{"/x/y/k" => "K"}, changed: %{}, removed: ["/x"]}
+
+      assert {:ok, diff, _} = VFS.diff(mounted, unmounted)
+      assert diff == %{added: %{"/x" => "shadowed"}, changed: %{}, removed: ["/x/y/k"]}
+    end
+
+    test "the shadowed file counts against no bound", %{unmounted: unmounted, mounted: mounted} do
+      # Two files, two bytes: "/a" and "/x/y/k". The 8-byte "/x" is not read.
+      assert {:ok, _, _} = VFS.contents(mounted, max_files: 2, max_bytes: 2)
+      assert {:error, %Error{kind: :einval}} = VFS.contents(mounted, max_files: 1)
+      assert {:error, %Error{kind: :einval}} = VFS.contents(mounted, max_bytes: 1)
+
+      # Unmounted, the same bytes bound is passed by "/x" alone.
+      assert {:error, %Error{kind: :einval, path: "/x"}} = VFS.contents(unmounted, max_bytes: 2)
+
+      # :max_entries counts what walk yields; the tightest bound that
+      # passes is the same whether or not the outer backend holds a
+      # file at /x beneath the mount.
+      clean =
+        VFS.new()
+        |> VFS.mount("/", VFS.Memory.new(%{"/a" => "A"}))
+        |> VFS.mount("/x/y", VFS.Memory.new(%{"/k" => "K"}))
+
+      tightest = fn fs ->
+        Enum.find(1..20, &match?({:ok, _, _}, VFS.contents(fs, max_entries: &1)))
+      end
+
+      assert tightest.(mounted) == tightest.(clean)
+      assert is_integer(tightest.(mounted))
+    end
+  end
+
   # Behaviour the mount table cannot make consistent on its own. Pinned
   # so a change is a decision, not an accident.
   describe "synthetic directories: pinned limitations" do
@@ -519,6 +574,20 @@ defmodule VFSTest do
       fs = VFS.umount(fs, "/x/y")
       assert {:ok, fs} = VFS.rm(fs, "/x")
       assert {:ok, _fs} = VFS.write_file(fs, "/x/new", "n")
+    end
+
+    test "LIMITATION: an EMPTY nested table at a mountpoint is listed by its parent but does not exist" do
+      # Pre-existing, and not a synthetic-directory question: /a is
+      # synthetic and lists the mountpoint `b`, but the table mounted at
+      # /a/b has no mounts, so it answers :enoent for its own root — a
+      # nested table has no root directory until something is mounted
+      # in it. The parent's listing and the child's stat disagree.
+      fs = VFS.new() |> VFS.mount("/a/b", VFS.new())
+
+      assert {:ok, %VFS.Stat{type: :directory}, _} = VFS.stat(fs, "/a")
+      assert {:ok, ["b"], _} = VFS.readdir(fs, "/a")
+      assert {false, _} = VFS.exists?(fs, "/a/b")
+      assert {:error, %Error{kind: :enoent}} = VFS.stat(fs, "/a/b")
     end
 
     test "LIMITATION: rm recursive: true of a mountpoint empties the backend; the mountpoint remains" do

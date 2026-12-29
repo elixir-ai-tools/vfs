@@ -1042,6 +1042,49 @@ defmodule VFS.ContractsTest do
         end
       end
     end
+
+    test "mkdir of a child with a malformed opts list does what a real parent does", %{fs: fs} do
+      for opts <- [
+            [{:parents, false}, 7],
+            [7, {:parents, false}],
+            [{:parents, nil}, 1],
+            [{:parents, false} | :x],
+            [{:parents, false}, {:a}]
+          ] do
+        assert tagged_kind(fn -> VFS.mkdir(fs, "/real/new", opts) end) == :ok
+        assert tagged_kind(fn -> VFS.mkdir(fs, "/x/new", opts) end) == :ok, inspect(opts)
+      end
+    end
+
+    # A synthetic directory is an existing parent, so below it the mount
+    # table must be indistinguishable from a real directory — same
+    # result, and no raise the backend would not have raised.
+    property "any opts shape gives the same result under a synthetic directory as under a real one",
+             %{fs: fs} do
+      check all opts <- odd_opts(), max_runs: 300 do
+        for {name, op} <- [
+              rm: &VFS.rm(fs, &1, opts),
+              mkdir: &VFS.mkdir(fs, &1, opts),
+              write_file: &VFS.write_file(fs, &1, "boom", opts),
+              stream_read: &VFS.stream_read(fs, &1, opts)
+            ],
+            below <- ["/new", "/g/new"] do
+          case tagged_kind(fn -> op.("/real" <> below) end) do
+            {:raised, _} ->
+              :ok
+
+            under_real ->
+              under_synthetic = tagged_kind(fn -> op.("/x" <> below) end)
+
+              assert under_synthetic == under_real, """
+              #{name} at #{below} with opts #{inspect(opts)}:
+              under a real directory:      #{inspect(under_real)}
+              under a synthetic directory: #{inspect(under_synthetic)}
+              """
+          end
+        end
+      end
+    end
   end
 
   # ─────────────────────────────────────────────────────────────────────
@@ -2406,6 +2449,8 @@ defmodule VFS.ContractsTest do
     e -> {:raised, e.__struct__}
   end
 
+  defp odd_flag, do: frequency([{2, member_of([false, nil, true])}, {1, term()}])
+
   # Things that turn up where a keyword list was expected.
   defp odd_opts do
     one_of([
@@ -2413,7 +2458,15 @@ defmodule VFS.ContractsTest do
       list_of(term(), max_length: 3),
       list_of(tuple({member_of([:recursive, :parents, :other]), term()}), max_length: 3),
       member_of([nil, %{}, %{recursive: true}, "recursive", :recursive, [[]], [:recursive]]),
-      constant([{:recursive, true} | :improper])
+      constant([{:recursive, true} | :improper]),
+      # An option the op reads, in a list that is not a keyword list.
+      bind(
+        tuple({member_of([:parents, :recursive]), odd_flag(), list_of(term(), max_length: 2)}),
+        fn
+          {key, value, junk} ->
+            member_of([[{key, value} | junk], junk ++ [{key, value}], [{key, value} | :improper]])
+        end
+      )
     ])
   end
 

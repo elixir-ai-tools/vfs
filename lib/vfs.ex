@@ -57,7 +57,7 @@ defmodule VFS do
   real *directory* at `/x` in the outer backend merges with the
   synthetic one (`readdir/2` lists both sets of names).
 
-  Three consequences worth knowing before relying on this:
+  Four consequences worth knowing before relying on this:
 
     * **A shadowed file still occupies its backend.** With a backend
       file at `/x` and a mount at `/x/y`, `/x` stats as a directory and
@@ -66,6 +66,11 @@ defmodule VFS do
       `/x` and nothing reachable through the table can remove it. Only
       `umount/2` of the mounts below clears it. Mount below a path the
       outer backend holds as a file only if that is what you want.
+    * **A synthetic directory no mount covers cannot hold anything
+      else.** With a mount at `/x/y` and none at `/` or `/x`, `/x` is a
+      directory, but `write_file/4` and `mkdir/3` of `/x/new` are
+      `:enoent`, with or without `parents: true`: there is no backend
+      to put it in. Mount one at `/` or `/x` first.
     * **The table answers before the covering mount does.** On a
       synthetic directory under a read-only mount, `write_file/4` is
       `:eisdir` and `rm/3` is `:eisdir` / `:exdev`, not `:erofs`.
@@ -294,9 +299,15 @@ defmodule VFS do
   An existing directory is `:eexist`, or a success no-op with
   `parents: true`. In a mount table, a path with a mount below it (see
   "Synthetic directories" in the moduledoc) is an existing directory:
-  nothing is created in any backend. A synthetic directory also counts
-  as an existing parent — `mkdir(fs, "/x/new")` succeeds without
-  `parents: true` when `/x` exists only because of a mount at `/x/y`.
+  nothing is created in any backend.
+
+  A synthetic directory also counts as an existing parent: when `/x`
+  exists only because of a mount at `/x/y`, `mkdir(fs, "/x/new")`
+  succeeds without `parents: true` — provided a writable mount covers
+  `/x` to hold the new directory. Otherwise it fails as that mount, or
+  the lack of one, dictates: `:enoent` when no mount covers `/x`,
+  `:erofs` under a read-only one, and `:enotdir` when the covering
+  backend holds a *file* at `/x` (shadowed by the mount below it).
 
   ## Examples
 
@@ -1487,11 +1498,15 @@ defimpl VFS.Mountable, for: VFS do
   # the user's namespace, so the plain mkdir must succeed: realize the
   # parent chain in the backend. Checked only on the failure path, so a
   # successful mkdir pays nothing for it.
+  #
+  # `:parents` is prepended, not `Keyword.put`: the first entry wins for
+  # `Keyword.get/3`, and `opts` the backend has just accepted may be a
+  # list that is not a keyword list, which `Keyword.put/3` raises on.
   defp mkdir_in(backend, sub, opts, vfs, p) do
     case VFS.Mountable.mkdir(backend, sub, opts) do
       {:error, %Error{kind: :enoent}} = missing_parent ->
         if VFS.__synthetic_dir__(vfs, VFS.Path.dirname(p)),
-          do: VFS.Mountable.mkdir(backend, sub, Keyword.put(opts, :parents, true)),
+          do: VFS.Mountable.mkdir(backend, sub, [{:parents, true} | opts]),
           else: missing_parent
 
       result ->
