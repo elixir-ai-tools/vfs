@@ -1035,6 +1035,43 @@ defmodule VFS.ContractsTest do
       end
     end
 
+    # A hand-built struct whose keys are not normalized absolute paths is
+    # a state `new/1` rejects, and what the ops return for it is undefined.
+    # But they must return: a trailing-slash or relative key used to put an
+    # empty name into the index, which the default walk joined back onto
+    # the same directory and followed forever. Only termination and
+    # no-raise are asserted here.
+    property "every op terminates and does not raise on a hand-built struct with arbitrary keys" do
+      check all tree_keys <- list_of(hostile_key(), max_length: 5),
+                dir_keys <- list_of(hostile_key(), max_length: 3),
+                max_runs: 150,
+                max_shrinking_steps: 5 do
+        by_hand = %VFS.Memory{tree: Map.new(tree_keys, &{&1, "x"}), dirs: MapSet.new(dir_keys)}
+        probes = ["/", "/a", "/a/b", "/b" | for("/" <> _ = key <- tree_keys ++ dir_keys, do: key)]
+
+        task =
+          Task.async(fn ->
+            for fs <- [by_hand, VFS.mount(VFS.new(), "/m", by_hand)], path <- probes do
+              {_, _} = VFS.Mountable.exists?(fs, path)
+              _ = VFS.Mountable.stat(fs, path)
+              _ = VFS.Mountable.readdir(fs, path)
+              _ = VFS.Mountable.stream_read(fs, path, [])
+              _ = VFS.Mountable.write_file(fs, path <> "/new", "y", [])
+              _ = VFS.Mountable.mkdir(fs, path <> "/dir", parents: true)
+              _ = VFS.Mountable.rm(fs, path, recursive: true)
+              fs |> VFS.Mountable.walk(path, include_dirs: true) |> Enum.count()
+            end
+          end)
+
+        result = Task.yield(task, 5_000) || Task.shutdown(task, :brutal_kill)
+
+        assert {:ok, counts} = result,
+               "an op hung or raised on keys #{inspect(tree_keys)} / #{inspect(dir_keys)}"
+
+        assert Enum.all?(counts, &is_integer/1)
+      end
+    end
+
     test "readdir lists files, explicit dirs and implicit dirs once each, sorted" do
       mem = VFS.Memory.new(%{"/d/b" => "", "/d/sub/f" => "", "/d/a" => ""})
       {:ok, mem} = VFS.Mountable.mkdir(mem, "/d/empty", [])
@@ -1406,6 +1443,28 @@ defmodule VFS.ContractsTest do
     {exists?, stat, names}
   end
 
+  defp hostile_key do
+    one_of([
+      member_of([
+        "",
+        "/",
+        "//",
+        "a",
+        "a/b",
+        "a/",
+        "/a/",
+        "/a//b",
+        "/a/./b",
+        "/a/../b",
+        "/a/b/",
+        "///"
+      ]),
+      member_of(["/a", "/a/b", "/b", "/a/b/c"]),
+      binary(max_length: 6),
+      map(binary(max_length: 6), &("/" <> &1))
+    ])
+  end
+
   defp walked(fs, root) do
     fs |> VFS.Mountable.walk(root, include_dirs: true) |> Enum.sort()
   end
@@ -1436,11 +1495,21 @@ defmodule VFS.ContractsTest do
     end)
   end
 
+  # The first call of a code path pays one-time costs (module loading,
+  # unconsolidated protocol dispatch) that dwarf a cheap op, so a test run
+  # on its own measured those instead of the work. Run `fun` once
+  # unmeasured, then take the least of three: one-time costs can only add.
   defp reductions(fun) do
-    {:reductions, before} = Process.info(self(), :reductions)
     fun.()
-    {:reductions, later} = Process.info(self(), :reductions)
-    later - before
+
+    Enum.min(
+      for _ <- 1..3 do
+        {:reductions, before} = Process.info(self(), :reductions)
+        fun.()
+        {:reductions, later} = Process.info(self(), :reductions)
+        later - before
+      end
+    )
   end
 
   # ── capabilities_at/2 routing: generators and an independent model ──

@@ -24,14 +24,19 @@ defmodule VFS.Memory do
   holds.
 
   Build values with `new/1` and change them through the protocol. Editing
-  `tree` or `dirs` of a struct that already has an index is not supported:
-  the index would no longer match.
+  `tree` or `dirs` of a struct that already has an index is undefined: the
+  stale `children` no longer matches them, so `exists?/2`, `stat/2`,
+  `readdir/2` and `walk/3` give answers that contradict each other.
 
   The index has one entry per directory, so a single path of depth D adds
   up to D entries. Their keys are sub-binaries of the path itself, so the
-  bytes are shared, not copied once per ancestor. Each key is still a
-  directory's full path, and a map lookup hashes the whole key, so writing
-  or removing one path of depth D and length L hashes O(D × L) bytes: about
+  bytes are shared, not copied once per ancestor. The other side of that
+  sharing: a directory's key can keep the path binary of the file that
+  created it referenced (the path, not the file's content) until that
+  directory itself is removed, even after the file is gone. Each key is
+  still a directory's full path, and a map lookup hashes the whole key, so
+  writing or removing one path of depth D and length L hashes O(D × L)
+  bytes: about
   15 ms for an 8 KB path 4,000 levels deep, and 16 times that for a path
   four times as deep. Nothing here limits path length; a consumer that
   accepts paths from untrusted input should.
@@ -45,7 +50,8 @@ defmodule VFS.Memory do
   the first operation builds the index from `tree` and `dirs`, which costs
   work proportional to everything the struct holds, and returns the indexed
   struct like any other threaded state (reads included). `walk/3` builds it
-  once for the whole walk.
+  once for the whole walk. `materialize/2` is the exception: it is a no-op
+  for this backend and returns such a struct as it was, still unindexed.
 
   **Keep the returned struct.** A caller who discards it and keeps calling
   with the unindexed one pays the full rebuild on every call: 200 reads on
@@ -54,8 +60,12 @@ defmodule VFS.Memory do
 
   Only `tree`, `dirs` and `mtimes` as `new/1` and the protocol would have
   produced them are supported. Behaviour is undefined for a hand-built
-  struct in a state `new/1` rejects (a relative or empty key in `tree`, a
-  path that is both a file and an ancestor of another).
+  struct in a state `new/1` rejects: a key in `tree` or `dirs` that is not
+  a normalized absolute path (empty, relative, with a trailing slash, with
+  `//`, `.` or `..`), or a path that is both a file and an ancestor of
+  another. Operations on such a struct still return (keys that are not
+  normalized absolute paths are left out of the index), but what they
+  return is not specified.
 
   ## Construction
 
@@ -416,10 +426,22 @@ defimpl VFS.Mountable, for: VFS.Memory do
   defp indexed(%Memory{children: children} = mem) when is_map(children), do: mem
 
   defp indexed(%Memory{tree: tree, dirs: dirs} = mem) do
-    from_files = Enum.reduce(tree, %{}, fn {path, _}, acc -> Memory.__link__(acc, path) end)
+    from_files = Enum.reduce(tree, %{}, fn {path, _}, acc -> link_normalized(path, acc) end)
     # `Map.put/3`, not `%{mem | ...}`: the key may be absent.
-    Map.put(mem, :children, Enum.reduce(dirs, from_files, &Memory.__link__(&2, &1)))
+    Map.put(mem, :children, Enum.reduce(dirs, from_files, &link_normalized(&1, &2)))
   end
+
+  # Hand-built keys are unchecked. One that is not a normalized absolute
+  # path ("", "a", "/a/", "/a//b") would put an empty name into the index
+  # (or raise in `__split__/1`), and the default walk joins an empty name
+  # back onto its own directory and never ends. Such keys are left out of
+  # the index. Only this rebuild pays for the check; `new/1` and the
+  # protocol ops only ever link normalized paths.
+  defp link_normalized("/" <> _ = path, children) do
+    if VFS.Path.normalize(path) == path, do: Memory.__link__(children, path), else: children
+  end
+
+  defp link_normalized(_relative, children), do: children
 
   # Takes `path` out of the index, with every implicit ancestor it leaves
   # empty. Relies on the invariant documented in `VFS.Memory`.
