@@ -10,60 +10,6 @@ will always be flagged here.
 
 ## [Unreleased]
 
-### Changed
-
-  - **Clearer `ArgumentError`s for three easy host mistakes** (#6). No
-    behaviour change for calls that were already correct. The messages
-    name the function, say what was expected, and describe what was
-    given.
-    - `VFS.Memory.new/1` given anything that is not a plain map (a list
-      of `{path, contents}` pairs, a keyword list, `nil`, a binary)
-      raised `FunctionClauseError`; it now raises `ArgumentError` saying
-      a map of absolute paths to binary contents is expected. Lists are
-      pointed at `Map.new/1`. The constructor still accepts maps only.
-    - `VFS.mount/3` given a third argument that is not a struct (a plain
-      map of files, a list, a binary, an atom) raised
-      `FunctionClauseError`; it now raises `ArgumentError` saying a
-      filesystem is expected, and a plain map is pointed at
-      `VFS.Memory.new/1`. Structs without a `VFS.Mountable` impl keep
-      their existing message.
-    - A relative path in a `VFS.Memory.new/1` seed now raises
-      ``VFS.Memory.new/1 seed paths must be absolute (start with `/`),
-      got: "notes.txt"`` — naming the constructor, where it previously
-      surfaced `VFS.Path.normalize/1`'s generic "VFS paths must be
-      absolute" message.
-
-  - **`VFS.Memory.new/1` and `VFS.mount/3` error messages never include
-    file contents, and have a hard size limit.** Seed values are file
-    contents (a `.env`, a token file) and these messages get forwarded
-    to end users and logs. A rejected argument is now described by its
-    shape — `a list of length 3`, `a plain map of size 2 with keys
-    "/a", "/b"`, `a %MapSet{} struct`, `a binary of byte_size 12` —
-    and only paths (binary map keys) and atoms are rendered. Each
-    rendered path is cut to 300 bytes on a UTF-8 character boundary, so
-    the limit does not depend on `inspect/2` options being honoured.
-    This also changes two older messages: a non-binary seed value used
-    to be `inspect`ed in full (a 5 MB value gave a 200 KB message) and
-    is now described by shape. `VFS.Path.normalize/1`'s message is
-    unchanged.
-
-  - **All `VFS.Memory.new/1` seed errors share one prefix,**
-    `VFS.Memory.new/1 seed ...`. The older ones said `VFS.Memory seed
-    ...`; code matching on that exact text needs updating.
-
-### Fixed
-
-  - **`VFS.Memory.new/1` silently accepted structs.** A struct passed
-    as the seed was enumerated instead of rejected: a `Range` or a
-    `MapSet` of non-pairs returned an empty backend; a `MapSet` or a
-    `%Stream{}` of `{path, contents}` pairs (e.g.
-    `Stream.map([{"/a", "x"}], & &1)`) happened to seed one; and a
-    non-enumerable struct raised `Protocol.UndefinedError`. The `@spec`
-    has always said "map"; every struct is now rejected with the same
-    `ArgumentError` as any other non-map. **This is a behaviour change
-    for callers that passed a `MapSet` or `Stream` of pairs** — wrap it
-    in `Map.new/1`.
-
 ## [0.1.0] - 2026-06-12
 
 First public release.
