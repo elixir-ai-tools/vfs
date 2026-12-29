@@ -10,6 +10,9 @@ A new library that replaces `feat/mountable-virtual-filesystem-core` in `just_ba
 >
 > **Amended 2026-06-10** (pre-0.1.0 release): code sketches below were written before implementation and have been updated to match the shipped surface — the 10-callback protocol, `%VFS.Error{}` struct returns (the draft used bare atoms), the trimmed capability set, and no `grep`/`glob`/`cp`/`mv` helpers in the library (consumer-side compositions). The decision table and rationale are original. Where this document and the code disagree, that is a bug — see CLAUDE.md.
 >
+> **Amended 2026-12-29** (0.1.1, issue #4): additions to the `VFS` helper layer, none to the protocol's ten callbacks.
+> (3) `VFS.capabilities_at/2`: the capabilities of the mount that owns a path (a synthetic directory has only `:read`, a path no mount owns has none), and `VFS.has_capabilities_at?/3`, the predicate over it that a caller writes at a gate.
+>
 > | Decision | Choice |
 > |---|---|
 > | Protocol name | `VFS.Mountable` (renamed from `VFS.Filesystem` per Dave — "filesystem" is overloaded) |
