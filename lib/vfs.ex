@@ -13,8 +13,8 @@ defmodule VFS do
   `materialize/2` — are wrapped in `:telemetry.span/3` so consumers can
   attach OpenTelemetry, log, or metric handlers. The cheap lookups
   (`exists?/2`, `stat/2`, `readdir/2`, `capabilities/1`,
-  `capabilities_at/2`) are not instrumented. The "Telemetry
-  events" section below is the full, exact contract.
+  `capabilities_at/2`, `has_capabilities_at?/3`) are not instrumented. The
+  "Telemetry events" section below is the full, exact contract.
 
   ## Quick tour
 
@@ -393,30 +393,133 @@ defmodule VFS do
 
   For a mount table this is the mount `path` routes to (followed through
   nested mount tables), where `capabilities/1` gives only what every mount
-  shares. A path no mount owns has no capabilities. For any other impl it
-  is `capabilities/1`.
+  shares. For any other impl it is `capabilities/1`.
 
-  Use it to decide before starting: `:write in VFS.capabilities_at(fs, path)`
-  says whether the mount accepts writes there. It does not say the write
-  will succeed (the path may be a directory).
+  A path no mount owns is answered by what the mount table itself does
+  there:
+
+    * a synthetic directory (an ancestor of a mountpoint, which
+      `exists?/2`, `stat/2` and `readdir/2` answer for) has exactly
+      `:read`;
+    * any other path has no capabilities at all.
+
+  A path that a mount owns is answered by that mount, also when it is an
+  ancestor of a deeper mountpoint.
+
+  This is the form for inspecting the whole set. To gate one operation,
+  `has_capabilities_at?/3` is the usual call:
+  `VFS.has_capabilities_at?(fs, path, :write)`.
+
+  The answer says whether the mount accepts the operation, not that it
+  will succeed (the path may be a directory). It holds for the exact
+  filesystem value checked, not for one re-mounted afterwards.
+
+  `path` is normalized like in every other helper; one that is not an
+  absolute path raises `ArgumentError`, whatever the impl.
 
   ## Examples
 
-      iex> fs = VFS.new() |> VFS.mount("/tmp", VFS.Memory.new())
-      iex> :write in VFS.capabilities_at(fs, "/tmp/scratch")
+      iex> fs = VFS.new() |> VFS.mount("/data/tmp", VFS.Memory.new())
+      iex> :write in VFS.capabilities_at(fs, "/data/tmp/scratch")
       true
-      iex> :write in VFS.capabilities_at(fs, "/elsewhere")
-      false
+      iex> VFS.capabilities_at(fs, "/data")
+      MapSet.new([:read])
+      iex> VFS.capabilities_at(fs, "/elsewhere")
+      MapSet.new([])
+      iex> VFS.capabilities_at(VFS.Memory.new(), "/f") == VFS.capabilities(VFS.Memory.new())
+      true
   """
   @spec capabilities_at(Mountable.t(), String.t()) :: MapSet.t(Mountable.capability())
-  def capabilities_at(%__MODULE__{} = vfs, path) do
-    case __resolve__(vfs, VPath.normalize(path)) do
-      {:ok, _mp, sub, backend} -> capabilities_at(backend, sub)
-      :no_mount -> MapSet.new()
+  def capabilities_at(impl, path), do: owner_capabilities(impl, VPath.normalize(path))
+
+  defp owner_capabilities(%__MODULE__{} = vfs, path) do
+    case __resolve__(vfs, path) do
+      {:ok, _mp, sub, backend} -> owner_capabilities(backend, sub)
+      :no_mount -> unowned_capabilities(__synthetic_dir__(vfs, path))
     end
   end
 
-  def capabilities_at(impl, _path), do: Mountable.capabilities(impl)
+  defp owner_capabilities(impl, _path), do: Mountable.capabilities(impl)
+
+  # A synthetic directory can be listed and stat'ed but never written.
+  defp unowned_capabilities(true), do: MapSet.new([:read])
+  defp unowned_capabilities(false), do: MapSet.new()
+
+  @doc """
+  Return whether the backend that owns `path` has every capability asked
+  for: one capability, or a list of them.
+
+  It is `capabilities_at/2` asked a question, so the two never disagree:
+  the same routing through mounts and nested mount tables, only `:read`
+  for a synthetic directory, nothing for a path no mount owns. An empty
+  list is `true`.
+
+  Like `capabilities_at/2`, the answer says the mount accepts the
+  operation, not that it will succeed, and it holds for the exact
+  filesystem value checked.
+
+  Raises `ArgumentError` if `path` is not an absolute path, or if the
+  third argument is not a capability atom or a proper list of them (`nil`
+  and booleans are not capabilities), so a malformed gate fails loudly
+  where a `false` would read as "not allowed".
+
+  ## Examples
+
+      iex> fs = VFS.new() |> VFS.mount("/data/tmp", VFS.Memory.new())
+      iex> VFS.has_capabilities_at?(fs, "/data/tmp/scratch", :write)
+      true
+      iex> VFS.has_capabilities_at?(fs, "/data/tmp/scratch", [:read, :write, :mkdir])
+      true
+      iex> VFS.has_capabilities_at?(fs, "/data/tmp/scratch", [:write, :lazy])
+      false
+
+  A read-only mount answers `false` for `:write`, as does a synthetic
+  directory, which is all the mount table has at `/data` here; a path no
+  mount owns has nothing, not even `:read`:
+
+      iex> fs = VFS.new() |> VFS.mount("/data/tmp", VFS.Memory.new())
+      iex> VFS.has_capabilities_at?(fs, "/data", :read)
+      true
+      iex> VFS.has_capabilities_at?(fs, "/data", :write)
+      false
+      iex> VFS.has_capabilities_at?(fs, "/elsewhere", :read)
+      false
+      iex> VFS.has_capabilities_at?(fs, "/elsewhere", [])
+      true
+
+      iex> VFS.has_capabilities_at?(VFS.Memory.new(), "/f", "write")
+      ** (ArgumentError) expected a capability atom or a list of capability atoms, got: "write"
+  """
+  @spec has_capabilities_at?(
+          Mountable.t(),
+          String.t(),
+          Mountable.capability() | [Mountable.capability()]
+        ) :: boolean
+  def has_capabilities_at?(impl, path, capabilities) do
+    wanted = capability_list!(capabilities)
+    owned = capabilities_at(impl, path)
+    Enum.all?(wanted, &(&1 in owned))
+  end
+
+  defp capability_list!(capabilities) when is_list(capabilities) do
+    if List.improper?(capabilities) or not Enum.all?(capabilities, &capability_atom?/1) do
+      raise_bad_capabilities!(capabilities)
+    end
+
+    capabilities
+  end
+
+  defp capability_list!(capability) do
+    if capability_atom?(capability), do: [capability], else: raise_bad_capabilities!(capability)
+  end
+
+  defp capability_atom?(term), do: is_atom(term) and term not in [nil, true, false]
+
+  @spec raise_bad_capabilities!(term) :: no_return
+  defp raise_bad_capabilities!(got) do
+    raise ArgumentError,
+          "expected a capability atom or a list of capability atoms, got: #{inspect(got)}"
+  end
 
   @doc """
   Lazily walk the tree under `root`. Emits `{path, %VFS.Stat{}}` tuples.

@@ -10,6 +10,11 @@ A new library that replaces `feat/mountable-virtual-filesystem-core` in `just_ba
 >
 > **Amended 2026-06-10** (pre-0.1.0 release): code sketches below were written before implementation and have been updated to match the shipped surface — the 10-callback protocol, `%VFS.Error{}` struct returns (the draft used bare atoms), the trimmed capability set, and no `grep`/`glob`/`cp`/`mv` helpers in the library (consumer-side compositions). The decision table and rationale are original. Where this document and the code disagree, that is a bug — see CLAUDE.md.
 >
+> **Amended 2026-12-29** (0.1.1, issue #4): additions to the `VFS` helper layer, none to the protocol's ten callbacks.
+> (1) `VFS.append_file/3`, with a new `:append` capability: a backend that lists it honours `append: true` on `write_file/4`, any other gets a read-then-write fallback. It is a capability and not a callback because third-party impls exist and a new callback would crash on them; it is not a bare option because backends ignore unknown options and would replace the file. The mount table refuses `append: true` with `:enotsup` for a mount without the capability.
+> (3) `VFS.capabilities_at/2`: the capabilities of the mount that owns a path (a synthetic directory has only `:read`, a path no mount owns has none), and `VFS.has_capabilities_at?/3`, the predicate over it that a caller writes at a gate.
+> New telemetry event `[:vfs, :append_file, _]`.
+>
 > | Decision | Choice |
 > |---|---|
 > | Protocol name | `VFS.Mountable` (renamed from `VFS.Filesystem` per Dave — "filesystem" is overloaded) |
@@ -25,11 +30,6 @@ A new library that replaces `feat/mountable-virtual-filesystem-core` in `just_ba
 > | Cross-backend pushdown | Deferred to optional secondary protocols (e.g. `VFS.Searchable`, `VFS.ContentAddressed`) when a pattern recurs. v1 has none. |
 > | Read/write protocol | Single combined protocol; not split. Read-only-ness is a `capabilities/1` property. |
 > | Runtime deps | `:telemetry` only (effectively-stdlib in Elixir; required for the agent-loop observability story). |
-> **Amended 2026-12-29** (0.1.1, issue #4): additions to the `VFS` helper layer, none to the protocol's ten callbacks.
-> (1) `VFS.append_file/3`, with a new `:append` capability: a backend that lists it honours `append: true` on `write_file/4`, any other gets a read-then-write fallback. It is a capability and not a callback because third-party impls exist and a new callback would crash on them; it is not a bare option because backends ignore unknown options and would replace the file. The mount table refuses `append: true` with `:enotsup` for a mount without the capability.
-> (3) `VFS.capabilities_at/2`: the capabilities of the mount that owns a path.
-> New telemetry event `[:vfs, :append_file, _]`.
->
 > | Cut from v0.1 protocol | `lstat`, `readlink`, `symlink`, `link`, `chmod`, `append_file` — no v1 backend uses them; YAGNI. Add when there's a real consumer. |
 > | `VFS.Git` | **Not in this library.** Lives as `defimpl VFS.Mountable, for: Exgit.Repository` inside `:exgit`. |
 > | `VFS.Overlay` / `VFS.ReadOnly` | **Not stock impls.** Documented as worked examples; users compose when needed. |
