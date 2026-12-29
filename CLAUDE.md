@@ -101,7 +101,7 @@ Things that are explicitly **not** protocol ops:
 - `chmod` — no real consumer yet. Memory tracks modes internally if needed; lift to a separate `VFS.Permissioned` protocol if a future backend cares.
 - `append_file` — composable from `read_file + write_file` at the consumer.
 - `hash` — deferred to an optional secondary protocol if patterns recur.
-- `contents`, `diff` — **not protocol ops, but shipped as `VFS` helpers** (`VFS.contents/2`, `VFS.diff/3`): compositions of `walk/3` + `stat` sizes + `stream_read/3`, bounded by `:max_files` / `:max_bytes`. A backend-native diff (git tree diff, checksum pushdown) is still deferred to an optional secondary protocol if a real backend needs it.
+- `contents`, `diff` — **not protocol ops, but shipped as `VFS` helpers** (`VFS.contents/2`, `VFS.diff/3`): compositions of `walk/3` + `stat` sizes + `stream_read/3`, bounded by `:max_entries` / `:max_files` / `:max_bytes`. Only `:max_entries` bounds the traversal itself (it counts directories too); `:max_files` and `:max_bytes` count what is read. Both cover only what `walk/3` can list — a directory whose `readdir` fails is silently absent (pinned as a known limitation in `contracts_test.exs`). A backend-native diff (git tree diff, checksum pushdown) is still deferred to an optional secondary protocol if a real backend needs it.
 - `%VFS.Match{}` or any op-specific result struct — plain tuples in consumer code; named types are a consumer-side concern.
 
 Backend-specific perf optimizations (e.g. an exgit pack-internal scanner) live in the backend module, **not** the core protocol. The protocol provides correctness and portability; the backend module provides peak perf when a caller can commit to a specific backend. This is the "escape hatch" pattern; it is not a leak.
@@ -125,8 +125,8 @@ VFS is a hot-path dep in agent loops. Observability is non-optional. Every publi
 | `[:vfs, :rm, _]` | `%{path, impl, opts}` | `%{duration}` |
 | `[:vfs, :walk, _]` | `%{root, impl, opts}` | `%{duration, entries}` (terminal — emitted on enumeration end) |
 | `[:vfs, :materialize, _]` | `%{impl}` | `%{duration}` |
-| `[:vfs, :contents, _]` | `%{impl, opts}` | `%{duration, files, bytes}` |
-| `[:vfs, :diff, _]` | `%{impl, before_impl, opts}` (`impl` is the `later` side) | `%{duration, added, changed, removed, bytes}` (`bytes` = bytes read) |
+| `[:vfs, :contents, _]` | `%{impl, opts}` | `%{duration, files, bytes}` (counts are 0 on error) |
+| `[:vfs, :diff, _]` | `%{impl, before_impl, opts}` (`impl` is the `later` side) | `%{duration, added, changed, removed, bytes}` (`bytes` = bytes read; counts are 0 on error) |
 | `[:vfs, :cache, :hit]` / `[:vfs, :cache, :miss]` | `%{path, impl}` | `%{}` |
 
 On error the `:stop` event metadata also includes `%{error: %VFS.Error{...}}`.

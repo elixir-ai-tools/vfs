@@ -785,27 +785,106 @@ defmodule VFS.ContractsTest do
   # lets an object store be read into memory, and one that fires early
   # loses data the caller asked for.
   describe "contents/2 bounds" do
-    property "succeeds iff file count <= :max_files and total bytes <= :max_bytes" do
+    property "succeeds iff entries <= :max_entries, files <= :max_files and bytes <= :max_bytes" do
       check all spec <- any_backend_mount_table_spec(),
+                max_entries <- one_of([constant(:infinity), integer(0..25)]),
                 max_files <- one_of([constant(:infinity), integer(0..12)]),
                 max_bytes <- one_of([constant(:infinity), integer(0..40)]),
-                max_runs: 200 do
+                max_runs: 300 do
         fs = build_any_backend_mount_table(spec)
         all = model_contents(spec)
+        opts = [max_entries: max_entries, max_files: max_files, max_bytes: max_bytes]
 
         fits? =
-          within?(map_size(all), max_files) and within?(total_bytes(all), max_bytes)
+          within?(entry_count(fs), max_entries) and within?(map_size(all), max_files) and
+            within?(total_bytes(all), max_bytes)
 
-        case VFS.contents(fs, max_files: max_files, max_bytes: max_bytes) do
+        case VFS.contents(fs, opts) do
           {:ok, contents, _fs} ->
-            assert fits?, "bounds #{max_files}/#{max_bytes} were ignored for #{inspect(all)}"
+            assert fits?, "bounds #{inspect(opts)} were ignored for #{inspect(all)}"
             assert contents == all
 
           {:error, %VFS.Error{kind: :einval, path: path}} ->
-            refute fits?, "bounds #{max_files}/#{max_bytes} fired early for #{inspect(all)}"
-            assert is_map_key(all, path), "bound error names #{inspect(path)}, not a file"
+            refute fits?, "bounds #{inspect(opts)} fired early for #{inspect(all)}"
+            assert is_binary(path), "a bound error must name the path that crossed it"
         end
       end
+    end
+
+    test ":max_entries counts every entry the walk visits, directories and the root included" do
+      # "/", "/a", "/a/b" — one file, three entries.
+      mem = VFS.Memory.new(%{"/a/b" => "x"})
+
+      assert {:ok, %{"/a/b" => "x"}, _} = VFS.contents(mem, max_entries: 3, max_files: 1)
+
+      assert {:error, %VFS.Error{kind: :einval, path: "/a/b"} = err} =
+               VFS.contents(mem, max_entries: 2)
+
+      assert Exception.message(err) =~ "max_entries"
+      assert {:error, %VFS.Error{kind: :einval, path: "/"}} = VFS.contents(mem, max_entries: 0)
+    end
+
+    test "a file whose stat under-reports is never asked for more than the budget plus one byte" do
+      # One 1000-byte chunk behind a stat that says 0. Without a
+      # :byte_range the whole chunk would exist before the bound fired.
+      big = String.duplicate("x", 1000)
+      q = VFS.Test.Quirky.new(%{"/a" => ["1234"], "/big" => [big]}, size: 0, ranges: true)
+
+      assert {:error, %VFS.Error{kind: :einval, path: "/big"}} = VFS.contents(q, max_bytes: 10)
+      assert_received {:stream_read, "/a", [byte_range: {0, 11}]}
+      # 4 bytes used, 6 left: 7 asked for, to tell "exactly fits" from "over".
+      assert_received {:stream_read, "/big", [byte_range: {0, 7}]}
+
+      assert {:ok, %{"/big" => ^big}, _} = VFS.contents(q, max_bytes: 1004)
+      assert {:error, %VFS.Error{kind: :einval}} = VFS.contents(q, max_bytes: 1003)
+
+      # Unbounded: no range is imposed on the backend.
+      assert {:ok, _, _} = VFS.contents(q)
+      assert_received {:stream_read, "/big", []}
+    end
+
+    test "a backend that ignores :byte_range is still bounded by the bytes it returns" do
+      q = VFS.Test.Quirky.new(%{"/big" => [String.duplicate("x", 50)]}, size: 0)
+      assert {:error, %VFS.Error{kind: :einval, path: "/big"}} = VFS.contents(q, max_bytes: 49)
+      assert {:ok, _, _} = VFS.contents(q, max_bytes: 50)
+    end
+
+    test "iodata chunks are read and counted, as read_file/2 accepts them" do
+      q = VFS.Test.Quirky.new(%{"/f" => [["a", "b"], "c", [?d, [<<"e">>]]]})
+
+      assert {:ok, contents, _} = VFS.contents(q)
+      assert contents == walk_and_read(q)
+      assert contents == %{"/f" => "abcde"}
+
+      assert {:ok, ^contents, _} = VFS.contents(q, max_bytes: 5)
+      assert {:error, %VFS.Error{kind: :einval, path: "/f"}} = VFS.contents(q, max_bytes: 4)
+      assert {:ok, %{added: ^contents}, _} = VFS.diff(VFS.new(), q)
+    end
+
+    test "a stat whose size is not an integer means unknown: no crash, bytes still counted" do
+      for size <- [nil, :unknown, -1] do
+        q = VFS.Test.Quirky.new(%{"/f" => ["abc"], "/g" => ["de"]}, size: size)
+
+        assert {:ok, contents, _} = VFS.contents(q)
+        assert contents == walk_and_read(q)
+        assert {:ok, ^contents, _} = VFS.contents(q, max_bytes: 5)
+        assert {:error, %VFS.Error{kind: :einval, path: "/g"}} = VFS.contents(q, max_bytes: 4)
+        assert {:ok, %{added: %{}, changed: %{}, removed: []}, _} = VFS.diff(q, q, max_bytes: 10)
+        assert {:error, %VFS.Error{kind: :einval}} = VFS.diff(q, q, max_bytes: 9)
+      end
+    end
+
+    test "a name a backend lists twice is read once and counted once" do
+      q = VFS.Test.Quirky.new(%{"/f" => ["abc"]}, listing: ["f", "f"])
+
+      assert {:ok, %{"/f" => "abc"}, _} = VFS.contents(q, max_bytes: 3, max_files: 1)
+      assert_received {:stream_read, "/f", _}
+      refute_received {:stream_read, "/f", _}
+
+      assert {:ok, %{added: %{"/f" => "abc"}}, _} = VFS.diff(VFS.new(), q, max_files: 1)
+      assert {:ok, %{removed: ["/f"]}, _} = VFS.diff(q, VFS.new(), max_files: 1)
+      # ...but each listing is an entry the walk visited: "/", "/f", "/f".
+      assert {:error, %VFS.Error{kind: :einval}} = VFS.contents(q, max_entries: 2)
     end
 
     test "a backend whose stat under-reports size is still bounded by the bytes read" do
@@ -815,7 +894,7 @@ defmodule VFS.ContractsTest do
       assert {:ok, %{"/a" => "12345", "/b" => "678"}, _} = VFS.contents(fs, max_bytes: 8)
     end
 
-    test "an unbounded backend terminates under :max_files or :max_bytes" do
+    test "an endless supply of non-empty files is stopped by :max_files or by :max_bytes" do
       for fs <- [
             VFS.Test.InfiniteTree.new(),
             VFS.new() |> VFS.mount("/inf", VFS.Test.InfiniteTree.new())
@@ -825,6 +904,91 @@ defmodule VFS.ContractsTest do
                  within_one_second(fn -> VFS.contents(fs, opts) end),
                "contents/2 with #{inspect(opts)} did not terminate over an infinite tree"
       end
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: :max_entries bounds the traversal itself
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # `:max_files` counts regular files and `:max_bytes` counts bytes
+  # read, so neither sees a walk that only ever visits directories, and
+  # `:max_bytes` never sees zero-byte files. `:max_entries` counts every
+  # entry the walk yields; it is the one bound that stops any walk that
+  # keeps yielding.
+  describe ":max_entries bounds the traversal" do
+    test "contents/2 returns :einval over every unbounded backend" do
+      for fs <- unbounded_backends() do
+        assert {:ok, {:error, %VFS.Error{kind: :einval, path: "/" <> _}}} =
+                 within_one_second(fn -> VFS.contents(fs, max_entries: 30) end),
+               "contents/2 did not terminate over #{inspect(fs)}"
+      end
+    end
+
+    test "a tree of directories with no files is stopped only by :max_entries" do
+      dirs = VFS.Test.DirsOnly.new()
+
+      assert {:ok, {:error, %VFS.Error{kind: :einval, path: "/" <> _}}} =
+               within_one_second(fn ->
+                 VFS.contents(dirs, max_files: 1, max_bytes: 1, max_entries: 50)
+               end)
+
+      # Pinned, not desired: without :max_entries the other two bounds
+      # never fire, because nothing they count ever appears.
+      assert nil ==
+               within(100, fn -> VFS.contents(dirs, max_files: 1, max_bytes: 1) end)
+    end
+
+    test "endless zero-byte files are stopped by :max_entries or :max_files, not :max_bytes" do
+      empties = VFS.Test.EndlessEmptyFiles.new()
+
+      for opts <- [[max_entries: 20], [max_files: 20]] do
+        assert {:ok, {:error, %VFS.Error{kind: :einval, path: "/" <> _}}} =
+                 within_one_second(fn -> VFS.contents(empties, opts) end)
+      end
+
+      assert nil == within(100, fn -> VFS.contents(empties, max_bytes: 10) end)
+    end
+
+    test "diff/3 returns :einval with an unbounded backend on either side" do
+      mem = VFS.Memory.new(%{"/file" => "x"})
+
+      for fs <- unbounded_backends(), {before, later} <- [{fs, mem}, {mem, fs}, {fs, fs}] do
+        assert {:ok, {:error, %VFS.Error{kind: :einval, path: "/" <> _}}} =
+                 within_one_second(fn -> VFS.diff(before, later, max_entries: 30) end),
+               "diff/3 did not terminate over #{inspect(fs)}"
+      end
+    end
+
+    test "known limitation: a walk that never yields is not stopped by any bound" do
+      # The infinite subtree under /subdir is shadowed by the Memory
+      # mount, so the mount table discards its entries one by one and
+      # the walk runs on without yielding anything to count.
+      # `VFS.walk(fs, "/") |> Enum.take(3)` hangs on the same input;
+      # that is `walk/3`'s behaviour, documented on `contents/2`.
+      fs =
+        VFS.new()
+        |> VFS.mount("/", VFS.Test.InfiniteTree.new())
+        |> VFS.mount("/subdir", VFS.Memory.new())
+
+      # "/subdir", "/" and "/file" are yielded; a fourth entry never is.
+      assert {:ok, {:error, %VFS.Error{kind: :einval, path: "/file"}}} =
+               within_one_second(fn -> VFS.contents(fs, max_entries: 2) end)
+
+      assert nil ==
+               within(100, fn -> VFS.contents(fs, max_entries: 3, max_files: 5, max_bytes: 100) end)
+
+      assert nil == within(100, fn -> fs |> VFS.walk("/") |> Enum.take(3) end)
+    end
+
+    test "diff/3 lists both sides before reading, so :max_bytes alone does not stop it" do
+      inf = VFS.Test.InfiniteTree.new()
+      assert nil == within(100, fn -> VFS.diff(VFS.Memory.new(), inf, max_bytes: 10) end)
+
+      assert {:ok, {:error, %VFS.Error{kind: :einval, path: "/" <> _}}} =
+               within_one_second(fn ->
+                 VFS.diff(VFS.Memory.new(), inf, max_bytes: 10, max_entries: 100)
+               end)
     end
   end
 
@@ -932,13 +1096,111 @@ defmodule VFS.ContractsTest do
     end
   end
 
+  # ─────────────────────────────────────────────────────────────────────
+  # KNOWN LIMITATION (pinned): an unlistable directory is absent
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # The default `walk/3` skips a subtree whose `readdir/2` fails, without
+  # an error. `contents/2` and `diff/3` cover what `walk/3` can list, so
+  # the files under such a directory are missing from `contents/2` and,
+  # in a `diff/3`, show up as removed or not at all. Both `@doc`s say so.
+  # Surfacing the error is a change to `walk/3`'s contract; these tests
+  # pin today's behaviour so that change is made on purpose.
+  describe "known limitation: a directory whose readdir fails is skipped, not reported" do
+    setup do
+      before = VFS.Memory.new(%{"/pub" => "p", "/secret/k" => "old"})
+      later = VFS.Memory.new(%{"/pub" => "p", "/secret/k" => "new", "/secret/planted" => "!"})
+      {:ok, before: before, later: later}
+    end
+
+    test "contents/2 omits the files under it and still succeeds", %{later: later} do
+      denied = VFS.Test.DeniedDir.new(later, ["/secret"])
+      assert {:ok, %{"/pub" => "p"} = contents, _} = VFS.contents(denied)
+      assert map_size(contents) == 1
+      # The files are there and readable by name.
+      assert {:ok, "new", _} = VFS.read_file(denied, "/secret/k")
+    end
+
+    test "diff/3: denied on the later side, its files read as removed", %{
+      before: before,
+      later: later
+    } do
+      denied = VFS.Test.DeniedDir.new(later, ["/secret"])
+
+      assert {:ok, %{added: %{}, changed: %{}, removed: ["/secret/k"]}, _} =
+               VFS.diff(before, denied)
+    end
+
+    test "diff/3: denied on both sides, a change and an addition are not seen at all", %{
+      before: before,
+      later: later
+    } do
+      assert {:ok, %{added: %{}, changed: %{}, removed: []}, _} =
+               VFS.diff(
+                 VFS.Test.DeniedDir.new(before, ["/secret"]),
+                 VFS.Test.DeniedDir.new(later, ["/secret"])
+               )
+    end
+  end
+
   describe "diff/3 bounds" do
-    property "succeeds iff both sides fit :max_files and the bytes read fit :max_bytes" do
+    test "diff(fs, fs) reads every file twice, and both reads count against :max_bytes" do
+      m = VFS.Memory.new(%{"/p" => "x"})
+      assert {:error, %VFS.Error{kind: :einval, path: "/p"}} = VFS.diff(m, m, max_bytes: 1)
+      assert {:ok, %{added: %{}, changed: %{}, removed: []}, _} = VFS.diff(m, m, max_bytes: 2)
+    end
+
+    property ":max_bytes is exact across both sides: one under fails, the total and one over pass" do
+      check all files <- shadowable_file_seed(),
+                edits <- list_of(member_of([:keep, :same_size, :grow, :remove]), length: 8),
+                added <- member_of([%{}, %{"/new" => "nn"}]),
+                backend_a <- member_of(@honest_backends),
+                backend_b <- member_of(@honest_backends),
+                max_runs: 200 do
+        later_files =
+          files
+          |> Enum.zip(edits)
+          |> Enum.flat_map(fn
+            {{path, bin}, :keep} -> [{path, bin}]
+            {{path, bin}, :same_size} -> [{path, String.duplicate("z", byte_size(bin))}]
+            {{path, bin}, :grow} -> [{path, bin <> "+"}]
+            {_, :remove} -> []
+          end)
+          |> Map.new()
+          |> Map.merge(added)
+
+        before = build_backend(backend_a, files)
+        later = build_backend(backend_b, later_files)
+
+        # Every byte of `later`, plus `before`'s copy of each file that
+        # kept its size (kept or edited in place).
+        total =
+          total_bytes(later_files) +
+            total_bytes(
+              Map.filter(files, fn {path, bin} ->
+                is_map_key(later_files, path) and byte_size(later_files[path]) == byte_size(bin)
+              end)
+            )
+
+        expected = model_diff(files, later_files)
+
+        assert {:ok, ^expected, _} = VFS.diff(before, later, max_bytes: total)
+        assert {:ok, ^expected, _} = VFS.diff(before, later, max_bytes: total + 1)
+
+        if total > 0 do
+          assert {:error, %VFS.Error{kind: :einval}} =
+                   VFS.diff(before, later, max_bytes: total - 1)
+        end
+      end
+    end
+
+    property "succeeds iff both sides fit :max_entries and :max_files, and the bytes read fit :max_bytes" do
       check all spec_a <- any_backend_mount_table_spec(@honest_backends),
                 spec_b <- any_backend_mount_table_spec(@honest_backends),
+                max_entries <- one_of([constant(:infinity), integer(0..25)]),
                 max_files <- one_of([constant(:infinity), integer(0..12)]),
                 max_bytes <- one_of([constant(:infinity), integer(0..60)]),
-                max_runs: 200 do
+                max_runs: 300 do
         a = build_any_backend_mount_table(spec_a)
         b = build_any_backend_mount_table(spec_b)
         before = model_contents(spec_a)
@@ -954,18 +1216,21 @@ defmodule VFS.ContractsTest do
              |> Map.new()
              |> total_bytes())
 
+        opts = [max_entries: max_entries, max_files: max_files, max_bytes: max_bytes]
+
         fits? =
-          within?(map_size(before), max_files) and within?(map_size(later), max_files) and
+          within?(entry_count(a), max_entries) and within?(entry_count(b), max_entries) and
+            within?(map_size(before), max_files) and within?(map_size(later), max_files) and
             within?(bytes_read, max_bytes)
 
-        case VFS.diff(a, b, max_files: max_files, max_bytes: max_bytes) do
+        case VFS.diff(a, b, opts) do
           {:ok, diff, _} ->
-            assert fits?, "bounds #{max_files}/#{max_bytes} were ignored"
+            assert fits?, "bounds #{inspect(opts)} were ignored"
             assert diff == model_diff(before, later)
 
           {:error, %VFS.Error{kind: :einval, path: path}} ->
-            refute fits?, "bounds #{max_files}/#{max_bytes} fired early"
-            assert is_map_key(before, path) or is_map_key(later, path)
+            refute fits?, "bounds #{inspect(opts)} fired early"
+            assert is_binary(path)
         end
       end
     end
@@ -1000,6 +1265,17 @@ defmodule VFS.ContractsTest do
       end
     end
 
+    test "a repeated key is :einval, whichever value comes first", %{fs: fs} do
+      for opts <- [
+            [max_files: 100, max_files: 0],
+            [max_files: 0, max_files: 100],
+            [max_bytes: 5, max_entries: 5, max_bytes: 5]
+          ] do
+        assert {:error, %VFS.Error{kind: :einval, path: nil}} = VFS.contents(fs, opts)
+        assert {:error, %VFS.Error{kind: :einval, path: nil}} = VFS.diff(fs, fs, opts)
+      end
+    end
+
     property "any well-formed bounds either succeed or fail :einval", %{fs: fs} do
       check all opts <- well_formed_bound_opts(), max_runs: 200 do
         assert match?({:ok, %{}, _}, VFS.contents(fs, opts)) or
@@ -1023,7 +1299,7 @@ defmodule VFS.ContractsTest do
         tuple({integer(), integer()})
       ])
 
-    key = member_of([:max_files, :max_bytes])
+    key = member_of([:max_files, :max_bytes, :max_entries])
     good_pair = tuple({key, one_of([integer(0..100), constant(:infinity)])})
 
     one_of([
@@ -1041,6 +1317,10 @@ defmodule VFS.ContractsTest do
       bind(tuple({list_of(good_pair, max_length: 2), key, bad_value}), fn {good, k, v} ->
         member_of([[{k, v} | good], good ++ [{k, v}]])
       end),
+      # a key given twice, both values valid
+      bind(tuple({good_pair, list_of(good_pair, max_length: 2)}), fn {{k, _} = pair, rest} ->
+        member_of([[pair, {k, 1} | rest], [pair | rest] ++ [{k, :infinity}]])
+      end),
       # an unknown key (a typo must not read as "unbounded")
       bind(list_of(good_pair, max_length: 2), fn good ->
         map(member_of([:max_byte, :maxbytes, :limit, :max_depth]), &[{&1, 1} | good])
@@ -1051,17 +1331,42 @@ defmodule VFS.ContractsTest do
   defp well_formed_bound_opts do
     list_of(
       tuple({
-        member_of([:max_files, :max_bytes]),
+        member_of([:max_files, :max_bytes, :max_entries]),
         one_of([integer(0..10), constant(:infinity)])
       }),
       max_length: 3
     )
+    |> map(&Enum.uniq_by(&1, fn {key, _} -> key end))
   end
 
-  defp within_one_second(fun) do
-    task = Task.async(fun)
-    Task.yield(task, 1_000) || Task.shutdown(task, :brutal_kill)
+  # Every backend in test/support whose walk never ends: endless files
+  # with bytes, an endless listing, directories only, endless empty files.
+  defp unbounded_backends do
+    [
+      VFS.Test.InfiniteTree.new(),
+      VFS.Test.LazyDir.new(),
+      VFS.Test.DirsOnly.new(),
+      VFS.Test.EndlessEmptyFiles.new(),
+      VFS.new() |> VFS.mount("/deep", VFS.Test.DirsOnly.new())
+    ]
   end
+
+  defp entry_count(fs), do: fs |> VFS.walk("/", include_dirs: true) |> Enum.count()
+
+  defp walk_and_read(fs) do
+    for {path, %VFS.Stat{type: :regular}} <- VFS.walk(fs, "/"), into: %{} do
+      {:ok, bin, _} = VFS.read_file(fs, path)
+      {path, bin}
+    end
+  end
+
+  # `nil` when `fun` is still running after `ms`.
+  defp within(ms, fun) do
+    task = Task.async(fun)
+    Task.yield(task, ms) || Task.shutdown(task, :brutal_kill)
+  end
+
+  defp within_one_second(fun), do: within(1_000, fun)
 
   defp within?(_n, :infinity), do: true
   defp within?(n, max), do: n <= max

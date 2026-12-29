@@ -56,6 +56,7 @@ defmodule VFS do
   `%{duration, added, changed, removed, bytes}`, where `bytes` is the
   bytes read. `diff/3` metadata carries `:impl` (the `later` side) and
   `:before_impl`.
+  On error their counts are `0`.
   """
 
   alias VFS.Error
@@ -380,32 +381,68 @@ defmodule VFS do
   The state is threaded back like every other read: the returned impl
   carries whatever caches the reads filled.
 
+  > #### Only what `walk/3` can list {: .warning}
+  >
+  > The result covers the files `walk/3` yields, and the default `walk/3`
+  > skips a directory whose `readdir/2` fails, without an error. The
+  > files under such a directory are **absent from the result and the
+  > call still succeeds**. A complete-looking map is not proof that every
+  > directory was listable.
+
   ## Options
 
   It reads everything into memory, so bound it when the backend may be
-  large (a database, an object store) or unbounded:
+  large (a database, an object store) or unbounded. Each option is a
+  non-negative integer or `:infinity` (the default):
 
-    * `:max_files` — the most files to read. Default `:infinity`.
-    * `:max_bytes` — the most bytes to read in total. Default `:infinity`.
+    * `:max_entries` — the most entries the walk may visit: every file
+      and every directory, the root included.
+    * `:max_files` — the most regular files in the result.
+    * `:max_bytes` — the most bytes to read in total.
 
-  Each is a non-negative integer or `:infinity`. Anything else — a
-  negative or non-integer value, an unknown key, options that are not a
-  keyword list — is `{:error, %VFS.Error{kind: :einval, path: nil}}`.
+  Anything else — a negative or non-integer value, an unknown key, a key
+  given twice, options that are not a keyword list — is
+  `{:error, %VFS.Error{kind: :einval, path: nil}}`.
+
+  ### Which bound guarantees termination
+
+    * `:max_entries` stops any walk that keeps yielding entries. It is
+      the one to set against a backend you do not control.
+    * `:max_files` stops the call only if regular files keep appearing.
+      An endless tree of directories never reaches it.
+    * `:max_bytes` bounds the bytes read. By itself it does not bound
+      the traversal: directories and zero-byte files never add to it.
+
+  No bound can stop a walk that runs forever *without yielding* — an
+  unbounded subtree hidden behind a longer mount, whose entries the
+  mount table discards one by one. `walk/3 |> Enum.take/2` hangs on the
+  same input.
 
   ## Errors
 
   All or nothing: there are no partial results.
 
     * A bound that is passed fails the call with
-      `%VFS.Error{kind: :einval}` whose `:path` is the file that crossed
-      it (a malformed option has `path: nil`). Reading stops there. A
-      file is refused from its `stat` size where that already passes
-      `:max_bytes`, before any of it is read; the bytes actually read are
-      counted too, for backends whose `stat` under-reports.
+      `%VFS.Error{kind: :einval}` whose `:path` is the entry that crossed
+      it and whose message names the option. A malformed option is also
+      `:einval`; the two are told apart by `:path`, which is `nil` for a
+      malformed option and set for a bound.
     * An error reading any one file fails the call with that error.
 
-  A subtree whose `readdir/2` fails is skipped, as in `walk/3`. An
-  unbounded backend never returns without a bound.
+  How `:max_bytes` is enforced: a file whose `stat` size already passes
+  the budget is refused before any of it is read. Otherwise it is read
+  with a `:byte_range` of the remaining budget plus one byte, so a
+  backend that honours `:byte_range` never produces more than one byte
+  over, even when its `stat` under-reports or cannot report a size. The
+  bytes that arrive are counted as well, for a backend that ignores the
+  range — that one can still materialize an oversized chunk before the
+  error.
+
+  ## Telemetry
+
+  `[:vfs, :contents, :start | :stop | :exception]`. `:stop` measures
+  `%{duration, files, bytes}`; on error both counts are `0`, whatever
+  was read before the failure, and the metadata carries `:error`.
 
   ## Examples
 
@@ -418,13 +455,21 @@ defmodule VFS do
       iex> {:error, err} = VFS.contents(mem, max_bytes: 4)
       iex> {err.kind, err.path}
       {:einval, "/a.txt"}
+
+  The root, `/dir` and the two files are four entries:
+
+      iex> mem = VFS.Memory.new(%{"/a.txt" => "1", "/dir/b.txt" => "2"})
+      iex> {:ok, _contents, _mem} = VFS.contents(mem, max_entries: 4)
+      iex> {:error, err} = VFS.contents(mem, max_entries: 3)
+      iex> err.kind
+      :einval
   """
   @spec contents(Mountable.t(), keyword) ::
           {:ok, %{String.t() => binary}, Mountable.t()} | {:error, Error.t()}
   def contents(impl, opts \\ []) do
     span(:contents, %{impl: impl_module(impl), opts: opts}, fn ->
       with {:ok, bounds} <- bounds(opts),
-           {:ok, files, bytes, impl2} <- read_all(impl, bounds) do
+           {:ok, files, bytes, _entries, impl2} <- read_all(impl, bounds) do
         {{:ok, files, impl2}, %{files: map_size(files), bytes: bytes}, %{}}
       else
         {:error, %Error{} = err} -> {{:error, err}, %{files: 0, bytes: 0}, %{error: err}}
@@ -446,31 +491,62 @@ defmodule VFS do
   Both impls are threaded back, as a pair in the usual last position,
   carrying whatever caches the reads filled.
 
+  > #### Only what `walk/3` can list {: .warning}
+  >
+  > Each side is the set of files `walk/3` yields, and the default
+  > `walk/3` skips a directory whose `readdir/2` fails, without an
+  > error. A directory that cannot be listed is **absent from that
+  > side**: if it is unlistable only in `later`, its files are reported
+  > as `removed`; only in `before`, as `added`; in both, changes under
+  > it are **not reported at all**. An empty diff is not proof that
+  > nothing changed under a directory you cannot list.
+
+  ## Bounds
+
+  `diff/3` lists both sides completely before it reads a byte. Against
+  a side that may be unbounded, set `:max_entries`: it is the bound that
+  stops the listing. `:max_bytes` alone never does, because no bytes
+  are read until both listings end; `:max_files` does only if regular
+  files keep appearing.
+
+  The options are those of `contents/2`, validated the same way, each a
+  non-negative integer or `:infinity` (the default):
+
+    * `:max_entries` — the most entries the walk may visit on *either*
+      side: files and directories, the root included.
+    * `:max_files` — the most regular files on *either* side.
+    * `:max_bytes` — the most bytes to read in total, both sides
+      together.
+
   ## What is read
 
   Sizes are compared before contents. A path in both whose two `stat`
   sizes differ is `changed` without reading `before`; equal sizes need
   both files read. Every file of `later` is read, since its contents are
-  either reported or compared. A removed file is never read.
+  either reported or compared. A removed file is never read. So
+  `diff(fs, fs)` reads every file twice, and both reads count against
+  `:max_bytes`.
 
-  Sizes are trusted: a backend whose `stat` mis-reports a size can have
-  an unchanged file reported as `changed` (applying the diff is still
-  correct).
-
-  ## Options
-
-  The same as `contents/2`, validated the same way:
-
-    * `:max_files` — the most files on *either* side. Default `:infinity`.
-    * `:max_bytes` — the most bytes to read in total, both sides
-      together. Default `:infinity`.
+  The size shortcut never misses a change. It can over-report: when the
+  two sides give different `stat` sizes for the same contents (a backend
+  whose `stat` cannot report a size, next to one that can), the
+  unchanged file is reported as `changed`. Applying the diff is still
+  correct.
 
   ## Errors
 
   As `contents/2`: a bound that is passed is `:einval` with the `:path`
-  that crossed it, an error reading any file on either side fails the
-  call, and there are no partial results. An unbounded backend on either
-  side never returns without `:max_files`.
+  that crossed it (a malformed option is `:einval` with `path: nil`), an
+  error reading any file on either side fails the call, and there are no
+  partial results.
+
+  ## Telemetry
+
+  `[:vfs, :diff, :start | :stop | :exception]`, with `:impl` (the
+  `later` side) and `:before_impl` in the metadata. `:stop` measures
+  `%{duration, added, changed, removed, bytes}`, `bytes` being the bytes
+  read; on error every count is `0`, whatever was read before the
+  failure, and the metadata carries `:error`.
 
   ## Examples
 
@@ -481,7 +557,7 @@ defmodule VFS do
       %{added: %{"/report.txt" => "ok"}, changed: %{"/a.txt" => "2"}, removed: ["/old.txt"]}
 
       iex> fs = VFS.Memory.new(%{"/a.txt" => "1"})
-      iex> {:ok, diff, _} = VFS.diff(fs, fs)
+      iex> {:ok, diff, _} = VFS.diff(fs, fs, max_entries: 2, max_bytes: 2)
       iex> diff
       %{added: %{}, changed: %{}, removed: []}
   """
@@ -491,10 +567,10 @@ defmodule VFS do
     meta = %{impl: impl_module(later), before_impl: impl_module(before), opts: opts}
 
     span(:diff, meta, fn ->
-      with {:ok, {max_files, max_bytes}} <- bounds(opts),
-           {:ok, old} <- list_files(before, max_files),
-           {:ok, new} <- list_files(later, max_files),
-           {:ok, diff, bytes, impls} <- compare(old, new, {before, later}, max_bytes) do
+      with {:ok, bounds} <- bounds(opts),
+           {:ok, old, _entries} <- list_files(before, bounds),
+           {:ok, new, _entries} <- list_files(later, bounds),
+           {:ok, diff, bytes, impls} <- compare(old, new, {before, later}, bounds.max_bytes) do
         counts = %{
           added: map_size(diff.added),
           changed: map_size(diff.changed),
@@ -591,25 +667,32 @@ defmodule VFS do
 
   # ── contents / diff ───────────────────────────────────────────────────────
 
-  @spec bounds(term) :: {:ok, {bound(), bound()}} | {:error, Error.t()}
+  @bound_keys [:max_entries, :max_files, :max_bytes]
+
+  @spec bounds(term) :: {:ok, %{required(atom) => bound()}} | {:error, Error.t()}
   defp bounds(opts) do
-    # Every pair is checked, not just the first per key: an unknown key
-    # is most likely a typo'd bound, and reading it as "unbounded" is
-    # the silent wrong answer.
-    if Keyword.keyword?(opts) and Enum.all?(opts, &bound?/1) do
-      {:ok, {Keyword.get(opts, :max_files, :infinity), Keyword.get(opts, :max_bytes, :infinity)}}
+    # Every pair is checked and no key may repeat: an unknown key is most
+    # likely a typo'd bound, and a repeated one has two answers. Reading
+    # either as "the caller meant unbounded" is the silent wrong answer.
+    if Keyword.keyword?(opts) and Enum.all?(opts, &bound?/1) and unique_keys?(opts) do
+      {:ok, Map.new(@bound_keys, &{&1, Keyword.get(opts, &1, :infinity)})}
     else
       message =
-        ":max_files and :max_bytes must each be a non-negative integer or :infinity, " <>
-          "and are the only options; got: #{inspect(opts)}"
+        "options must be a keyword list of :max_entries, :max_files, :max_bytes, each given " <>
+          "once as a non-negative integer (:infinity for no limit); got: #{inspect(opts)}"
 
       {:error, Error.new(:einval, message: message)}
     end
   end
 
-  defp bound?({key, :infinity}) when key in [:max_files, :max_bytes], do: true
-  defp bound?({key, n}) when key in [:max_files, :max_bytes], do: is_integer(n) and n >= 0
+  defp bound?({key, :infinity}) when key in @bound_keys, do: true
+  defp bound?({key, n}) when key in @bound_keys, do: is_integer(n) and n >= 0
   defp bound?(_), do: false
+
+  defp unique_keys?(opts) do
+    keys = Keyword.keys(opts)
+    keys == Enum.uniq(keys)
+  end
 
   defp within(_count, :infinity, _option, _path), do: :ok
   defp within(count, max, _option, _path) when count <= max, do: :ok
@@ -619,55 +702,89 @@ defmodule VFS do
      Error.new(:einval, path: path, message: "#{inspect(option)} #{max} exceeded at #{path}")}
   end
 
-  # Calls the protocol, not `walk/3`, so the composition emits only its
-  # own telemetry span.
-  defp regular_files(impl) do
-    impl
-    |> Mountable.walk("/", [])
-    |> Stream.filter(fn {_path, %VFS.Stat{type: type}} -> type == :regular end)
-  end
+  # Directories are asked for so that `:max_entries` can count them: a
+  # walk that only ever meets directories yields nothing otherwise, and
+  # no bound would see it. Calls the protocol, not `walk/3`, so the
+  # composition emits only its own telemetry span.
+  defp entries(impl), do: Mountable.walk(impl, "/", include_dirs: true)
 
-  # Reads are interleaved with the walk, not run after it, so either
-  # bound halts an unbounded backend.
-  defp read_all(impl, {max_files, max_bytes}) do
+  # Reads are interleaved with the walk, not run after it, so
+  # `:max_bytes` fires on the first file that crosses it instead of
+  # after the whole tree is listed.
+  defp read_all(impl, bounds) do
     impl
-    |> regular_files()
-    |> Enum.reduce_while({:ok, %{}, 0, impl}, fn {path, stat}, {:ok, files, bytes, acc} ->
-      with :ok <- within(map_size(files) + 1, max_files, :max_files, path),
-           {:ok, bin, acc} <- read_bounded(acc, path, stat, bytes, max_bytes) do
-        {:cont, {:ok, Map.put(files, path, bin), bytes + byte_size(bin), acc}}
+    |> entries()
+    |> Enum.reduce_while({:ok, %{}, 0, 0, impl}, fn {path, stat}, {:ok, files, bytes, seen, acc} ->
+      with :ok <- within(seen + 1, bounds.max_entries, :max_entries, path),
+           {:ok, files, bytes, acc} <- read_entry(stat, path, files, bytes, acc, bounds) do
+        {:cont, {:ok, files, bytes, seen + 1, acc}}
       else
         {:error, %Error{}} = error -> {:halt, error}
       end
     end)
   end
 
-  defp list_files(impl, max_files) do
+  defp read_entry(%VFS.Stat{type: :regular} = stat, path, files, bytes, impl, bounds)
+       when not is_map_key(files, path) do
+    with :ok <- within(map_size(files) + 1, bounds.max_files, :max_files, path),
+         {:ok, bin, impl} <- read_bounded(impl, path, stat, bytes, bounds.max_bytes) do
+      {:ok, Map.put(files, path, bin), bytes + byte_size(bin), impl}
+    end
+  end
+
+  # A directory, a non-regular entry, or a path the backend listed twice
+  # (reading it again would count its bytes twice).
+  defp read_entry(_stat, _path, files, bytes, impl, _bounds), do: {:ok, files, bytes, impl}
+
+  defp list_files(impl, bounds) do
     impl
-    |> regular_files()
-    |> Enum.reduce_while({:ok, %{}}, fn {path, stat}, {:ok, stats} ->
-      case within(map_size(stats) + 1, max_files, :max_files, path) do
-        :ok -> {:cont, {:ok, Map.put(stats, path, stat)}}
+    |> entries()
+    |> Enum.reduce_while({:ok, %{}, 0}, fn {path, stat}, {:ok, stats, seen} ->
+      with :ok <- within(seen + 1, bounds.max_entries, :max_entries, path),
+           {:ok, stats} <- list_entry(stat, path, stats, bounds.max_files) do
+        {:cont, {:ok, stats, seen + 1}}
+      else
         {:error, %Error{}} = error -> {:halt, error}
       end
     end)
   end
 
-  # `used` is the bytes already read against `max_bytes`. stat.size is
-  # checked first so an over-limit file is never pulled into memory; the
-  # chunks are still counted because a backend's stat may under-report.
+  defp list_entry(%VFS.Stat{type: :regular} = stat, path, stats, max_files)
+       when not is_map_key(stats, path) do
+    with :ok <- within(map_size(stats) + 1, max_files, :max_files, path) do
+      {:ok, Map.put(stats, path, stat)}
+    end
+  end
+
+  defp list_entry(_stat, _path, stats, _max_files), do: {:ok, stats}
+
+  # `used` is the bytes already read against `max_bytes`. Three guards,
+  # cheapest first: stat.size refuses an over-limit file before any read;
+  # `:byte_range` stops a backend whose stat under-reports from producing
+  # more than one byte past the budget; and the bytes that arrive are
+  # counted, for a backend that ignores the range.
   defp read_bounded(impl, path, %VFS.Stat{size: size}, used, max_bytes) do
-    with :ok <- within(used + size, max_bytes, :max_bytes, path),
-         {:ok, stream, impl2} <- Mountable.stream_read(impl, path, []),
+    with :ok <- within(used + known_size(size), max_bytes, :max_bytes, path),
+         {:ok, stream, impl2} <- Mountable.stream_read(impl, path, read_opts(used, max_bytes)),
          {:ok, bin} <- drain(stream, path, used, max_bytes) do
       {:ok, bin, impl2}
     end
   end
 
+  # A size that is not a non-negative integer (S3-style `nil`) is
+  # unknown, not zero: it only means the pre-check has nothing to say.
+  defp known_size(size) when is_integer(size) and size >= 0, do: size
+  defp known_size(_unknown), do: 0
+
+  # One byte more than the budget, so "exactly fits" and "over" differ.
+  defp read_opts(_used, :infinity), do: []
+  defp read_opts(used, max_bytes), do: [byte_range: {0, max_bytes - used + 1}]
+
   defp drain(stream, path, used, max_bytes) do
     stream
     |> Enum.reduce_while({:ok, [], used}, fn chunk, {:ok, chunks, total} ->
-      total = total + byte_size(chunk)
+      # iodata_length, not byte_size: `read_file/2` accepts iodata chunks.
+      total = total + IO.iodata_length(chunk)
 
       case within(total, max_bytes, :max_bytes, path) do
         :ok -> {:cont, {:ok, [chunks, chunk], total}}
@@ -714,6 +831,8 @@ defmodule VFS do
     {:ok, :changed, bytes, before}
   end
 
+  # The bytes already read from `later` are carried in: the two sides
+  # share one `:max_bytes` budget.
   defp verdict(old_stat, _new_stat, new_bin, {before, path}, bytes, max_bytes) do
     with {:ok, old_bin, before} <- read_bounded(before, path, old_stat, bytes, max_bytes) do
       verdict = if old_bin == new_bin, do: :unchanged, else: :changed

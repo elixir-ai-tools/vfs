@@ -20,9 +20,19 @@ will always be flagged here.
     another: `{:ok, %{added: %{path => new}, changed: %{path => new},
     removed: [sorted paths]}, {before, later}}`. Sizes from `stat` are
     compared first; a file is read from both sides only when they match.
-  - Both take `:max_files` / `:max_bytes` (default `:infinity`). A bound
-    that is passed, or a malformed option, is `:einval`; an error reading
-    any one file fails the whole call. No partial results.
+  - Both take `:max_entries` / `:max_files` / `:max_bytes` (default
+    `:infinity`). `:max_entries` counts every entry the walk visits,
+    directories included, and is the bound that stops an unbounded
+    backend; `:max_files` counts regular files; `:max_bytes` counts bytes
+    read and is also passed down as a `:byte_range`, so a backend whose
+    `stat` under-reports is not read past the budget. A bound that is
+    passed, or a malformed option (bad value, unknown key, repeated key),
+    is `:einval`; an error reading any one file fails the whole call. No
+    partial results.
+  - Known limitation: both cover what `walk/3` can list. The default
+    walker skips a directory whose `readdir/2` fails, so its files are
+    absent from `contents/2`, and in a `diff/3` appear as removed or not
+    at all.
   - Telemetry: `[:vfs, :contents, :start | :stop | :exception]` and
     `[:vfs, :diff, :start | :stop | :exception]`, one span per call.
 

@@ -443,7 +443,9 @@ defmodule VFS.ConformanceCase do
             {:ok, fs} = VFS.write_file(fresh(), "/a", "12345")
             assert {:error, %Error{kind: :einval, path: "/a"}} = VFS.contents(fs, max_bytes: 4)
             assert {:error, %Error{kind: :einval, path: "/a"}} = VFS.contents(fs, max_files: 0)
-            assert {:ok, _, _} = VFS.contents(fs, max_bytes: 5, max_files: 1)
+            # "/" and "/a" are two entries.
+            assert {:error, %Error{kind: :einval, path: "/a"}} = VFS.contents(fs, max_entries: 1)
+            assert {:ok, _, _} = VFS.contents(fs, max_bytes: 5, max_files: 1, max_entries: 2)
           end
         end
       end
