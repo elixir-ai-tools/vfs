@@ -34,6 +34,9 @@ defimpl VFS.Mountable, for: VFS.Test.PassThrough do
   def write_file(%PassThrough{inner: inner}, path, content, opts),
     do: rewrap(Mountable.write_file(inner, path, content, opts))
 
+  def append_file(%PassThrough{inner: inner}, path, content),
+    do: rewrap(Mountable.append_file(inner, path, content))
+
   def mkdir(%PassThrough{inner: inner}, path, opts),
     do: rewrap(Mountable.mkdir(inner, path, opts))
 

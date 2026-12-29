@@ -176,6 +176,11 @@ defimpl VFS.Mountable, for: VFS.Test.ExgitMount do
   end
 
   def write_file(_, p, _, _), do: {:error, Error.new(:erofs, path: p)}
+
+  # No `use VFS.Skeleton` here, so the default is delegated to by hand.
+  # This mount lists no `:write`, so it refuses with `:erofs` and fetches
+  # nothing.
+  def append_file(mount, path, content), do: VFS.Default.append_file(mount, path, content)
   def mkdir(_, p, _), do: {:error, Error.new(:erofs, path: p)}
   def rm(_, p, _), do: {:error, Error.new(:erofs, path: p)}
 

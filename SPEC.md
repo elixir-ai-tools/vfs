@@ -10,16 +10,18 @@ A new library that replaces `feat/mountable-virtual-filesystem-core` in `just_ba
 >
 > **Amended 2026-06-10** (pre-0.1.0 release): code sketches below were written before implementation and have been updated to match the shipped surface — the 10-callback protocol, `%VFS.Error{}` struct returns (the draft used bare atoms), the trimmed capability set, and no `grep`/`glob`/`cp`/`mv` helpers in the library (consumer-side compositions). The decision table and rationale are original. Where this document and the code disagree, that is a bug — see CLAUDE.md.
 >
-> **Amended 2026-12-29** (0.1.1, issue #4): additions to the `VFS` helper layer, none to the protocol's ten callbacks.
+> **Amended 2026-12-29** (0.1.1, issue #4): one addition to the protocol and two to the `VFS` helper layer.
+> (1) `append_file/3` is the protocol's **eleventh callback**: `append_file(impl, path, content) :: {:ok, impl} | {:error, %VFS.Error{}}` adds `content` to the end of a file, creating it if missing, with the parent-directory and error rules of `write_file/4`. `VFS.Skeleton` supplies a default (`VFS.Default.append_file/3`: read with the impl's own `stream_read/3`, write old plus new with its own `write_file/4`, the impl from the read threaded into the write; a backend without `:write` is refused with `:erofs` before anything is read), `VFS.Memory` implements it natively, the mount table routes it exactly like `write_file/4`, and `VFS.append_file/3` is the public helper, with telemetry event `[:vfs, :append_file, _]`. It meets the bar in "When to add a new primitive": composed from `stream_read` + `write_file` it costs the size of the file per append (quadratic for a script that logs line by line), and backends differ (a binary extended in place, an object store's append call, SQL `content || $1`). It takes no options: a backend ignores options it does not know, so none could be relied on.
+> This supersedes two things. The decision-table row "Cut from v0.1 protocol" no longer covers `append_file`. And the design first proposed for this issue, never released, is withdrawn: an `:append` capability plus an `append: true` option on `write_file/4`. A wrapper backend that forwarded its inner backend's `capabilities/1` but not the option inherited the capability without honouring it, and an append silently replaced the file. There is no `:append` capability and `write_file/4` has no `:append` option. The cost is on backend authors: a `defimpl` that does not `use VFS.Skeleton` must add the callback (one line delegating to `VFS.Default.append_file/3`).
 > (2) `VFS.rename/3`: a write then a remove within one mount, `:exdev` across mounts, files only (a directory at either end is `:eisdir`, a synthetic directory included, and `:eisdir` wins over `:exdev`); no capability, since a native rename has no protocol entry point without a new callback.
 > New telemetry event `[:vfs, :rename, _]`. This narrows the 2026-06-10 note above: `cp` stays a consumer-side composition, `mv` of a single file is now `VFS.rename/3`.
 > (3) `VFS.capabilities_at/2`: the capabilities of the mount that owns a path (a synthetic directory has only `:read`, a path no mount owns has none), and `VFS.has_capabilities_at?/3`, the predicate over it that a caller writes at a gate.
 >
-> **Amended 2026-12-29** (issue #5): `VFS.contents/2` and `VFS.diff/3` are added as helpers in the `VFS` module — read every regular file into a `%{path => binary}` map, and say what changed between two filesystem values. They are compositions of `walk/3`, `stat` sizes and `stream_read/3`, exactly the "caller composes from two walks + comparison" this document describes, lifted into the library because a second consumer needed the same code. The protocol is unchanged at 10 callbacks: no new callback, error kind or capability. Both thread state back (`{:ok, contents, impl}`, `{:ok, diff, {before, later}}`), take `:max_entries` / `:max_files` / `:max_bytes` bounds (`:max_entries` counts every entry the walk visits and is the one that bounds traversal), and fail whole on any error. ~~They cover what `walk/3` can list: a directory whose `readdir/2` fails is skipped by the default walker and is absent from the result.~~ (Superseded by the strict-walk amendment below.) A backend-native diff remains deferred (see "When to add a new primitive").
+> **Amended 2026-12-29** (issue #5): `VFS.contents/2` and `VFS.diff/3` are added as helpers in the `VFS` module — read every regular file into a `%{path => binary}` map, and say what changed between two filesystem values. They are compositions of `walk/3`, `stat` sizes and `stream_read/3`, exactly the "caller composes from two walks + comparison" this document describes, lifted into the library because a second consumer needed the same code. These two add no callback, error kind or capability. Both thread state back (`{:ok, contents, impl}`, `{:ok, diff, {before, later}}`), take `:max_entries` / `:max_files` / `:max_bytes` bounds (`:max_entries` counts every entry the walk visits and is the one that bounds traversal), and fail whole on any error. ~~They cover what `walk/3` can list: a directory whose `readdir/2` fails is skipped by the default walker and is absent from the result.~~ (Superseded by the strict-walk amendment below.) A backend-native diff remains deferred (see "When to add a new primitive").
 >
 > **Amended 2026-12-29** (strict walk): `walk/3` takes a `:strict` option. Lenient (the default, unchanged) it skips a directory whose `readdir/2` fails and an entry whose `stat/2` fails. With `strict: true` it yields `{:error, %VFS.Error{}}` in their place — `:path` naming the directory or entry, `:mount` set by a mount table — and carries on; it does not raise. A tagged element, not an exception, because the walk is a bare lazy `Enumerable`: an element is remapped by a mount table with a plain `Stream.flat_map` (an exception would need `rescue` around a suspended reduce, and would catch the consumer's own raises too), it needs no `try/rescue` for control flow, and the walk can continue, so a caller can fail on the first error or collect every hole. `VFS.contents/2` and `VFS.diff/3` walk strictly by default and fail with the first such error; `strict: false` restores the lenient answer. No new callback, error kind or capability: `:strict` is an option on an existing callback. The mount table passes it to every mount, nested tables included, and drops an error at a path another mount covers. A backend with a native `walk/3` must honour the option itself; one that ignores it is lenient and is not detected at run time — the conformance suite fails it (a strict walk of a missing root must yield its `:enoent`). A capability atom that would let a caller check at run time was considered and not added: every existing backend, including those on the skeleton default, would have to declare it.
 >
-> **Amended 2026-12-29** (synthetic directories): in a `%VFS{}` mount table, a path with a mount beneath it (`/x` with a mount at `/x/y`) is a directory for *every* op, not only `stat` / `exists?` / `readdir` as first shipped. `stream_read` and `write_file` on it are `:eisdir`; `mkdir` is `:eexist`, or a success no-op with `parents: true` that creates nothing in any backend; `rm` is `:eisdir`, and `rm` with `recursive: true` is `:exdev` and removes nothing, because a removal never crosses a mount boundary. A backend *file* at such a path is shadowed — not listed by `walk`, not readable, not removable through the table — until the mount beneath it is removed with `umount`; a backend *directory* there merges with the synthetic one. No new callback, error kind or capability.
+> **Amended 2026-12-29** (synthetic directories): in a `%VFS{}` mount table, a path with a mount beneath it (`/x` with a mount at `/x/y`) is a directory for *every* op, not only `stat` / `exists?` / `readdir` as first shipped. `stream_read`, `write_file` and `append_file` on it are `:eisdir`; `mkdir` is `:eexist`, or a success no-op with `parents: true` that creates nothing in any backend; `rm` is `:eisdir`, and `rm` with `recursive: true` is `:exdev` and removes nothing, because a removal never crosses a mount boundary. A backend *file* at such a path is shadowed — not listed by `walk`, not readable, not removable through the table — until the mount beneath it is removed with `umount`; a backend *directory* there merges with the synthetic one. No new callback, error kind or capability.
 >
 > | Decision | Choice |
 > |---|---|
@@ -36,7 +38,7 @@ A new library that replaces `feat/mountable-virtual-filesystem-core` in `just_ba
 > | Cross-backend pushdown | Deferred to optional secondary protocols (e.g. `VFS.Searchable`, `VFS.ContentAddressed`) when a pattern recurs. v1 has none. |
 > | Read/write protocol | Single combined protocol; not split. Read-only-ness is a `capabilities/1` property. |
 > | Runtime deps | `:telemetry` only (effectively-stdlib in Elixir; required for the agent-loop observability story). |
-> | Cut from v0.1 protocol | `lstat`, `readlink`, `symlink`, `link`, `chmod`, `append_file` — no v1 backend uses them; YAGNI. Add when there's a real consumer. |
+> | Cut from v0.1 protocol | `lstat`, `readlink`, `symlink`, `link`, `chmod`, `append_file` — no v1 backend uses them; YAGNI. Add when there's a real consumer. (`append_file` got one and is a callback since 0.1.1: see the 2026-12-29 amendment.) |
 > | `VFS.Git` | **Not in this library.** Lives as `defimpl VFS.Mountable, for: Exgit.Repository` inside `:exgit`. |
 > | `VFS.Overlay` / `VFS.ReadOnly` | **Not stock impls.** Documented as worked examples; users compose when needed. |
 > | S3 backend | Deferred from v1 |
@@ -255,6 +257,12 @@ defprotocol VFS.Mountable do
   @spec write_file(t, path, binary, keyword) :: {:ok, t} | {:error, VFS.Error.t()}
   def write_file(impl, path, content, opts)
 
+  # Since 0.1.1. Adds to the end, creating the file if missing; errors as
+  # `write_file/4`. No opts: a backend ignores options it does not know,
+  # which is why append is a callback and not a `write_file/4` option.
+  @spec append_file(t, path, binary) :: {:ok, t} | {:error, VFS.Error.t()}
+  def append_file(impl, path, content)
+
   @spec mkdir(t, path, keyword) :: {:ok, t} | {:error, VFS.Error.t()}
   def mkdir(impl, path, opts)
 
@@ -268,10 +276,11 @@ defprotocol VFS.Mountable do
 end
 ```
 
-Ten callbacks — that is the entire shipped surface. The draft additionally
-sketched `lstat`, `readlink`, `read_file`-as-callback, `append_file`,
-`chmod`, `symlink`, and `link`; all were cut before 0.1 (no v1 backend used
-them — see the decision table).
+Eleven callbacks — that is the entire shipped surface: ten in 0.1.0, and
+`append_file/3` since 0.1.1. The draft additionally sketched `lstat`,
+`readlink`, `read_file`-as-callback, `append_file`, `chmod`, `symlink`, and
+`link`; all were cut before 0.1 (no v1 backend used them — see the decision
+table), and only `append_file` has come back.
 
 Backends that don't support an op return `{:error, %VFS.Error{kind: :enotsup}}`. `capabilities/1` reports the set so callers can avoid trying. Capability atoms: `:read`, `:write`, `:mkdir` (write does not imply mkdir — flat-keyed backends like S3 support `:write` without it), plus pushdown/streaming markers `:native_walk`, `:native_stream_read`, and `:lazy` (the impl benefits from `materialize/2` before bulk reads).
 
@@ -286,7 +295,7 @@ defmodule VFS.Skeleton do
   The required minimum for any backend: `stream_read/3`, `readdir/2`,
   `stat/2`, `exists?/2`, `write_file/4`, `mkdir/3`, `rm/3`,
   `capabilities/1` (read-only backends refuse the mutations with :erofs).
-  The skeleton supplies `walk/3` and `materialize/2`.
+  The skeleton supplies `walk/3`, `materialize/2` and `append_file/3`.
   """
   defmacro __using__(_opts) do
     quote do
@@ -294,13 +303,16 @@ defmodule VFS.Skeleton do
       def walk(impl, root, opts),   do: VFS.Default.walk(impl, root, opts)
       def materialize(impl, _opts), do: {:ok, impl}
 
-      defoverridable walk: 3, materialize: 2
+      # ── append default composed from stream_read + write_file ──
+      def append_file(impl, path, content), do: VFS.Default.append_file(impl, path, content)
+
+      defoverridable walk: 3, materialize: 2, append_file: 3
     end
   end
 end
 ```
 
-The default `walk` lives in `VFS.Default.walk/3` — a lazy depth-first traversal that recursively `readdir`s. The eager read is *not* a protocol op or skeleton default: `VFS.read_file/2` (the public helper) runs `stream_read/3` into a binary, so every backend gets it for free and backends with bytes already in hand return a single-chunk stream. The cache-eviction caveat (cache state populated *during* enumeration doesn't escape the stream) is documented below; `materialize/2` is the lever for callers who need it pre-populated.
+The default `walk` lives in `VFS.Default.walk/3` — a lazy depth-first traversal that recursively `readdir`s. The default `append_file` lives in `VFS.Default.append_file/3` — a read of the whole file, then a write of old plus new content; it costs the file's size per append and is not atomic on a backend with external state, which is what a native implementation is for. The eager read is *not* a protocol op or skeleton default: `VFS.read_file/2` (the public helper) runs `stream_read/3` into a binary, so every backend gets it for free and backends with bytes already in hand return a single-chunk stream. The cache-eviction caveat (cache state populated *during* enumeration doesn't escape the stream) is documented below; `materialize/2` is the lever for callers who need it pre-populated.
 
 ### Example: how `:exgit` ships a defimpl (lives in exgit, not vfs)
 
@@ -469,6 +481,7 @@ The bar for adding a new protocol op: **it can't be expressed efficiently in ter
 | `glob` (declarative path filter) | Consumer-side, not protocol op | Composes from `walk + path match`. Could become a `:glob` *option* on `walk` in v0.2 if backends with metadata indexes (sqlite-backed, S3) want pushdown. |
 | `hash(path)` (content-addressed) | Not in v1 | Git has it natively; nobody else does yet. Future `VFS.ContentAddressed` optional protocol when a second backend gains native hashes. |
 | `diff(fs1, fs2)` | Helper, not protocol op (amended 2026-12-29) | Cross-FS, expensive in general. `VFS.diff/3` composes it from two walks + size/content comparison, with `:max_entries` / `:max_files` / `:max_bytes` bounds. Future `VFS.Diffable` if a backend needs native pushdown (git tree diff, checksums). |
+| `append_file(path, content)` | Protocol op since 0.1.1 (amended 2026-12-29) | Composed from `stream_read + write_file` it costs the file's size per append; `VFS.Memory` extends a binary in place, an object store or a database appends its own way. Default in `VFS.Skeleton` for everyone else. |
 | `find(predicate)` (stat-based) | Not in v1 | Caller `Stream.filter`s walk output. Pushdown only matters for backends with metadata indexes; deferred until that comes up. |
 
 The principle: **start with the smallest sufficient set of primitives. Add ops only when the composed version is provably wrong (incorrect, leaks, blows memory) for some real backend.**
@@ -563,7 +576,7 @@ defimpl VFS.Mountable, for: VFS do
         {:error, VFS.Error.new(:enoent, path: path)}
     end
   end
-  # ... etc — readdir, stat, walk, write_file, mkdir, rm all follow the same shape
+  # ... etc — readdir, stat, walk, write_file, append_file, mkdir, rm all follow the same shape
 end
 ```
 
@@ -672,6 +685,8 @@ defimpl VFS.Mountable, for: MyApp.ReadOnly do
   def write_file(_, path, _, _), do: {:error, VFS.Error.new(:erofs, path: path)}
   def mkdir(_, path, _),         do: {:error, VFS.Error.new(:erofs, path: path)}
   def rm(_, path, _),            do: {:error, VFS.Error.new(:erofs, path: path)}
+  # append_file/3: the skeleton default refuses with :erofs, since
+  # capabilities/1 below has no :write.
 
   def capabilities(%{inner: i}),
     do: VFS.Mountable.capabilities(i) |> MapSet.intersection(MapSet.new([:read, :native_walk, :native_stream_read, :lazy]))
@@ -739,8 +754,8 @@ These were considered and deliberately punted; flagging here so the reviewer doe
 **`ivarvong/vfs`:**
 - [ ] Repo created, `mix new` skeleton, zero non-stdlib deps
 - [ ] `VFS.Stat`, `VFS.Path` (pure path utilities)
-- [ ] `VFS.Mountable` protocol — 10 callbacks; Skeleton supplies `walk`/`materialize` defaults
-- [ ] `VFS.Default` — fallback impl for `walk`
+- [ ] `VFS.Mountable` protocol — 11 callbacks (10 in 0.1.0, `append_file` since 0.1.1); Skeleton supplies `walk`/`materialize`/`append_file` defaults
+- [ ] `VFS.Default` — fallback impls for `walk` and `append_file`
 - [ ] `VFS.Skeleton` — `use`-able macro that wires the defaults
 - [ ] `VFS.Memory` — in-memory backend (port + simplification of `JustBash.FS.InMemoryFS`)
 - [ ] `%VFS{}` mount-table struct + `defimpl VFS.Mountable, for: VFS` (port of existing routing logic from `feat/mountable-virtual-filesystem-core`)

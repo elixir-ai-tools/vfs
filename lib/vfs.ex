@@ -9,8 +9,8 @@ defmodule VFS do
   `%VFS{}` for namespacing.
 
   The data-flow ops in this module — `read_file/2`, `stream_read/3`,
-  `write_file/4`, `rename/3`, `mkdir/3`, `rm/3`, `walk/3`,
-  `materialize/2`, `contents/2`, `diff/3` — are wrapped in
+  `write_file/4`, `append_file/3`, `rename/3`, `mkdir/3`, `rm/3`,
+  `walk/3`, `materialize/2`, `contents/2`, `diff/3` — are wrapped in
   `:telemetry.span/3` so consumers can attach OpenTelemetry, log, or
   metric handlers. The cheap lookups (`exists?/2`, `stat/2`,
   `readdir/2`, `capabilities/1`, `capabilities_at/2`,
@@ -43,6 +43,7 @@ defmodule VFS do
       iex> {:ok, ["y"], _} = VFS.readdir(fs, "/x")
       iex> {:error, %VFS.Error{kind: :eisdir}} = VFS.read_file(fs, "/x")
       iex> {:error, %VFS.Error{kind: :eisdir}} = VFS.write_file(fs, "/x", "boom")
+      iex> {:error, %VFS.Error{kind: :eisdir}} = VFS.append_file(fs, "/x", "boom")
       iex> {:error, %VFS.Error{kind: :eexist}} = VFS.mkdir(fs, "/x")
       iex> {:ok, _} = VFS.mkdir(fs, "/x", parents: true)
       iex> {:error, %VFS.Error{kind: :eisdir}} = VFS.rm(fs, "/x")
@@ -73,8 +74,9 @@ defmodule VFS do
       `:enoent`, with or without `parents: true`: there is no backend
       to put it in. Mount one at `/` or `/x` first.
     * **The table answers before the covering mount does.** On a
-      synthetic directory under a read-only mount, `write_file/4` is
-      `:eisdir` and `rm/3` is `:eisdir` / `:exdev`, not `:erofs`.
+      synthetic directory under a read-only mount, `write_file/4` and
+      `append_file/3` are `:eisdir` and `rm/3` is `:eisdir` / `:exdev`,
+      not `:erofs`.
     * **`rm(fs, "/", recursive: true)` is `:exdev`** on any table with a
       mount below the root. To clear a workspace, remove each mount's
       contents: `readdir/2` the root and `rm/3` what it lists, mount by
@@ -87,6 +89,7 @@ defmodule VFS do
     * `[:vfs, :read_file, :start | :stop | :exception]`
     * `[:vfs, :stream_read, :start | :stop | :exception]`
     * `[:vfs, :write_file, :start | :stop | :exception]`
+    * `[:vfs, :append_file, :start | :stop | :exception]`
     * `[:vfs, :rename, :start | :stop | :exception]`
     * `[:vfs, :mkdir, :start | :stop | :exception]`
     * `[:vfs, :rm, :start | :stop | :exception]`
@@ -98,6 +101,9 @@ defmodule VFS do
 
   Metadata always includes `%{impl: <impl module>}`. Errors land in the
   `:stop` event metadata as `%{error: %VFS.Error{...}}`.
+
+  `append_file/3` emits its own event only, also when the backend's
+  append is the default read-then-write (`VFS.Default.append_file/3`).
 
   `rename/3` is a composition of protocol ops; it emits its own event
   only, not the events of the read, write and remove it is made of.
@@ -324,6 +330,97 @@ defmodule VFS do
   end
 
   @doc """
+  Add `content` to the end of the file at `path`, creating the file if it
+  is missing.
+
+  Everything but the content is as `write_file/4` at the same path: the
+  same handling of missing parent directories and the same errors.
+  Appending onto a directory is `:eisdir` (in a mount table that includes
+  a path with a mount below it, see "Synthetic directories" in the
+  moduledoc), a path beneath a file is `:enotdir`, a read-only mount is
+  `:erofs`, a path no mount owns is `:enoent`. On an error nothing is
+  written. Appending an empty binary to a missing file creates it empty.
+
+  One exception to "the same errors": a backend that takes the default
+  append and has no `:write` in its capabilities is refused with
+  `:erofs` without being called, whatever its `write_file/4` would
+  answer. See `VFS.Default.append_file/3`.
+
+  A `content` that is not a binary, or a `path` that is not an absolute
+  path, raises `ArgumentError`. That covers those two arguments only: a
+  first argument that is not a struct raises `FunctionClauseError`, as
+  in the other helpers.
+
+  ## Cost
+
+  What an append costs is up to the backend that owns `path`
+  (`VFS.Mountable.append_file/3`):
+
+    * `VFS.Memory` appends in place: a run of appends to one file costs
+      work in proportion to the bytes appended, not to the size of the
+      file. **That holds only while nothing reads the whole file between
+      the appends.** Reading the file (`read_file/2`, `contents/2`) makes
+      the next append copy all of it once: about 370 µs per append for a
+      6 MB file. A loop that appends a line and then reads the log back
+      is still quadratic. See "Appending" in `VFS.Memory`.
+    * A backend without an append of its own gets the default,
+      `VFS.Default.append_file/3`: it reads the whole file and writes it
+      back, so every append costs the size of the file, and holds the
+      old and the new content at once (about twice the file's size in
+      memory at its peak). On a backend
+      whose data lives outside its struct that pair is not atomic: a
+      change another writer makes between the read and the write is
+      lost.
+
+  ## Telemetry
+
+  `[:vfs, :append_file, :start | :stop | :exception]` with
+  `%{path, impl, bytes}`, where `bytes` is the size of `content`, not of
+  the file. One span per call: the read and write a default append is
+  made of emit nothing.
+
+  ## Examples
+
+      iex> mem = VFS.Memory.new(%{"/log" => "one\\n"})
+      iex> {:ok, mem} = VFS.append_file(mem, "/log", "two\\n")
+      iex> {:ok, mem} = VFS.append_file(mem, "/new/log", "first\\n")
+      iex> {:ok, "one\\ntwo\\n", mem} = VFS.read_file(mem, "/log")
+      iex> {:ok, "first\\n", _mem} = VFS.read_file(mem, "/new/log")
+      iex> :ok
+      :ok
+
+      iex> fs = VFS.new() |> VFS.mount("/", VFS.Memory.new(%{"/dir/f" => "x"}))
+      iex> {:error, %VFS.Error{kind: :eisdir, path: "/dir"}} = VFS.append_file(fs, "/dir", "x")
+      iex> {:error, %VFS.Error{kind: :enotdir}} = VFS.append_file(fs, "/dir/f/below", "x")
+      iex> :ok
+      :ok
+  """
+  @spec append_file(Mountable.t(), String.t(), binary) ::
+          {:ok, Mountable.t()} | {:error, Error.t()}
+  def append_file(impl, path, content) do
+    # Checked before the span: its metadata carries the content's size.
+    # The message gives the shape only; the content may be a secret.
+    if not is_binary(content) do
+      raise ArgumentError,
+            "VFS.append_file/3 expects a binary as its third argument (the content to append), " <>
+              "got: #{__describe__(content, :contents)}"
+    end
+
+    span(
+      :append_file,
+      %{path: path, impl: impl_module(impl), bytes: byte_size(content)},
+      fn ->
+        # Normalized here, like `rename/3`, so that a malformed path is
+        # the same `ArgumentError` whatever the backend does with paths.
+        case Mountable.append_file(impl, VPath.normalize(path), content) do
+          {:ok, _} = ok -> {ok, %{}, %{}}
+          {:error, %Error{} = err} -> {{:error, err}, %{}, %{error: err}}
+        end
+      end
+    )
+  end
+
+  @doc """
   Move the regular file at `from` to `to`, replacing a file already there.
 
     * Both paths must be owned by the same mount. Across mounts the
@@ -331,16 +428,27 @@ defmodule VFS do
       copy and remove yourself if a move that is not atomic is acceptable.
       A target that no mount owns is `:exdev` too. The error's `:mount` is
       the outermost mountpoint that owns `to`, or `nil` when none does.
-    * Renaming a file onto itself leaves it in place.
-    * Directories are not moved: a directory at `from` or at `to` is
-      `:eisdir`. That includes a mountpoint and, in a mount table, a path
+    * Renaming a file onto itself leaves it in place. "Itself" means
+      that `from` and `to` normalize to the same path string; nothing
+      else is compared. On a backend that treats two different paths as
+      the same file (a case-insensitive store, where `/Log` and `/log`
+      are one file), a rename between them writes `to` and then removes
+      `from`, which **removes the file**. Compare such paths yourself
+      before renaming on such a backend.
+    * Directories are not moved: a directory at `from` is `:eisdir`, and
+      so is a directory at `to`, with one exception given below (a
+      rename within a read-only mount). That includes a mountpoint and, in a mount table, a path
       with a mount below it (see "Synthetic directories" in the
       moduledoc): with a mount at `/x/y`, `/x` is a directory to
       `rename/3` whether or not a root mount exists, and a backend file
       shadowed at `/x` can be renamed only after `umount/2`.
     * `:eisdir` wins over `:exdev`. A rename that is across mounts *and*
-      has a directory at either end is `:eisdir`, so the answer for a
-      directory does not depend on how the mounts are laid out.
+      has a directory at either end is `:eisdir`, not `:exdev`.
+    * A directory at `to` is not `:eisdir` in every layout. Within one
+      mount it is that backend's `write_file/4` that answers, and a
+      read-only mount refuses the write before it looks at the target:
+      a rename within a read-only mount onto a directory there is
+      `:erofs`. From any other mount the same target is `:eisdir`.
     * The source is looked at first: a missing `from` is `:enoent` and a
       directory at `from` is `:eisdir`, whatever `to` is.
     * A *child* of a synthetic directory is an ordinary path, owned by
@@ -1753,6 +1861,23 @@ defimpl VFS.Mountable, for: VFS do
     case route(vfs, p) do
       {:ok, mp, sub, backend} ->
         backend |> VFS.Mountable.write_file(sub, content, opts) |> mutated(vfs, p, mp)
+
+      {:synthetic, mp} ->
+        {:error, Error.new(:eisdir, path: p, mount: mp)}
+
+      :no_mount ->
+        {:error, Error.new(:enoent, path: p)}
+    end
+  end
+
+  # Routed exactly like `write_file/4`; the owning backend appends its
+  # own way (natively, or by `VFS.Default.append_file/3`).
+  def append_file(%VFS{} = vfs, path, content) do
+    p = VFS.Path.normalize(path)
+
+    case route(vfs, p) do
+      {:ok, mp, sub, backend} ->
+        backend |> VFS.Mountable.append_file(sub, content) |> mutated(vfs, p, mp)
 
       {:synthetic, mp} ->
         {:error, Error.new(:eisdir, path: p, mount: mp)}
