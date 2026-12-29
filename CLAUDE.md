@@ -343,6 +343,33 @@ mutations (different code, same observable behavior).
 Mutation testing is the cure for "100% line coverage but bugs slip
 through" — the lines run, but no assertion catches the wrong answer.
 
+## Changelog and releases
+
+`CHANGELOG.md` is hand-written, follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and is the source for every release's notes. Adapted from the release practice of our `lua` library.
+
+- **A PR does not edit `CHANGELOG.md`.** Every PR adding lines at the same place gives every other open PR a conflict, and entries written one PR at a time do not add up to something a person can read. The file is assembled from PR descriptions when a release is prepared, on a release-prep branch. `[Unreleased]` stays empty between releases.
+- **The PR description carries a `## Changelog` section** (the PR template has it). Group entries under `### Added`, `### Changed`, `### Deprecated`, `### Removed`, `### Fixed` or `### Security`, using only the ones needed. If nothing is visible to a user or a backend author, write `None`. Keep it accurate when the PR changes during review: it is the source for the release.
+- **Write entries for a developer who upgrades**: what changed for them, in plain words, not how it was implemented. Internal work (CI, refactors, tests, tooling) is left out. A performance gain gets at most one line, with a measured figure. Every claim is checked against the code, not the PR title.
+- **Breaking goes under Changed**, starting with **Breaking:**, and says what used to happen, what happens now, and what to do. A "fix" that makes a previously accepted input fail, or changes which `:kind` a failure returns, is Breaking, not Fixed.
+- **Every change to `VFS.Mountable` is Breaking**, with what a backend implementer must do (the callback to add and a minimal implementation), because a new callback breaks every hand-written backend. The same care applies to the rest of the public contract: capability atoms, `%VFS.Error{}` kinds, `%VFS.Stat{}` fields, telemetry event names and metadata keys, and error message text.
+- **Releases happen only through the `prepare-release` skill** (`.claude/skills/prepare-release/SKILL.md`), which holds the whole procedure: the assessment against the last tag, the version argument, the changelog and release PRs, and the draft GitHub release. It stops for the owner's explicit go before cutting anything.
+- **Nobody tags or publishes by hand.** No `git tag`, no `mix hex.publish`. Publishing the draft GitHub release pushes the tag and triggers `.github/workflows/release.yml`, which runs the gates and publishes to Hex.
+
+Example PR description section:
+
+```markdown
+## Changelog
+
+### Changed
+
+- **Breaking:** `VFS.rm/3` of a mountpoint returns `:exdev`. It used to return
+  `:eisdir`. Match on `:exdev`, or `umount/2` first.
+
+### Fixed
+
+- `VFS.readdir/2` no longer lists a name twice when two mounts share a parent.
+```
+
 ## When in doubt
 
 - Default to **no** for protocol changes. The surface is small on purpose.

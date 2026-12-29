@@ -1,0 +1,77 @@
+name: Publish to Hex.pm
+
+# Runs only when a GitHub release is published (a draft being published
+# counts). Publishing the release is what creates the tag, so by the time
+# this runs the tag exists and points at the release commit. There is no
+# push, pull_request or workflow_dispatch trigger on purpose: the only way
+# to start a Hex publish is to publish a release.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+# One publish at a time, and never cancel one that has started.
+concurrency:
+  group: hex-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: mix check, docs, hex.publish
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      # Keep this pair equal to the "current stable" leg of the ci.yml
+      # matrix, so a release is never built on a toolchain CI has not run
+      # `mix check` (which compiles with --warnings-as-errors) on. Not the
+      # release-candidate leg: a package should not be published from a
+      # pre-release compiler.
+      - uses: erlef/setup-beam@v1
+        with:
+          elixir-version: "1.18.4"
+          otp-version: "27.2"
+
+      - run: mix deps.get
+
+      # The tag is made from the release's target commit. If that commit's
+      # mix.exs says another version, the wrong thing is about to be
+      # published: stop before anything else runs.
+      - name: Check the tag matches the version in mix.exs
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version="$(mix run --no-start --no-compile --no-deps-check -e 'IO.puts(Mix.Project.config()[:version])')"
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::release tag $TAG does not match mix.exs version $version"
+            exit 1
+          fi
+
+      # Nothing below runs if a gate fails. `mix check` is the same command
+      # CI and the pre-commit hook run: format, compile with warnings as
+      # errors, credo, dialyzer, and the tests with the 100% coverage gate.
+      - name: Build PLT
+        env:
+          MIX_ENV: test
+        run: mix dialyzer --plt
+
+      - name: Run mix check
+        env:
+          MIX_ENV: test
+        run: mix check
+
+      # ex_doc is a :dev dependency, so this and the publish run in :dev.
+      - name: Build docs
+        run: mix docs --warnings-as-errors
+
+      # HEX_API_KEY is a repository secret holding a Hex API key that may
+      # publish the :vfs package. A maintainer creates it; see the
+      # prepare-release skill.
+      - name: Publish
+        env:
+          HEX_API_KEY: ${{ secrets.HEX_API_KEY }}
+        run: mix hex.publish --yes
