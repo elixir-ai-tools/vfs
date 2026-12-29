@@ -2,8 +2,12 @@ defmodule VFS.DefaultTest do
   @moduledoc """
   Direct tests for `VFS.Default.walk/3` covering edge cases and error
   paths that aren't naturally exercised through the conformance suite.
+  `VFS.Default.append_file/3` is covered by its doctest here and by the
+  contract properties in `contracts_test.exs`.
   """
   use ExUnit.Case, async: true
+
+  doctest VFS.Default
 
   test "walk on a non-existent root yields an empty stream" do
     fs = VFS.Memory.new()

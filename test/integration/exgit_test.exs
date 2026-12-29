@@ -139,6 +139,18 @@ defmodule VFS.Integration.ExgitTest do
     assert {:error, %VFS.Error{kind: :erofs}} = VFS.write_file(fs, "/repo/x", "y")
   end
 
+  # ExgitMount does not `use VFS.Skeleton`; its `append_file/3` delegates
+  # to `VFS.Default.append_file/3` by hand, like any third-party impl.
+  test "appends are refused with :erofs, for a missing path and a blob", %{repo: repo} do
+    fs = VFS.new() |> VFS.mount("/repo", ExgitMount.new(repo))
+    [{blob, _stat} | _] = fs |> VFS.walk("/repo") |> Enum.take(1)
+
+    assert {:error, %VFS.Error{kind: :erofs, path: "/repo/x", mount: "/repo"}} =
+             VFS.append_file(fs, "/repo/x", "y")
+
+    assert {:error, %VFS.Error{kind: :erofs, path: ^blob}} = VFS.append_file(fs, blob, "y")
+  end
+
   test "capabilities reports :read and :lazy, not :write", %{repo: repo} do
     mount = ExgitMount.new(repo)
     caps = VFS.Mountable.capabilities(mount)
