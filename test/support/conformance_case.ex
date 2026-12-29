@@ -260,6 +260,39 @@ defmodule VFS.ConformanceCase do
             assert {:error, %Error{kind: :eisdir}} = VFS.write_file(fs, "/dir", "no")
           end
         end
+
+        # Every writable backend passes these, with or without the
+        # `:append` capability: without it `VFS.append_file/3` falls back
+        # to a read and a write, and the observable result is the same.
+        describe "append_file/3" do
+          test "creates a missing file" do
+            {:ok, fs} = VFS.append_file(fresh(), "/log", "one\n")
+            assert {:ok, "one\n", _fs} = VFS.read_file(fs, "/log")
+          end
+
+          test "adds to the end of an existing file" do
+            {:ok, fs} = VFS.write_file(fresh(), "/log", "one\n")
+            {:ok, fs} = VFS.append_file(fs, "/log", "two\n")
+            {:ok, fs} = VFS.append_file(fs, "/log", "")
+            assert {:ok, "one\ntwo\n", _fs} = VFS.read_file(fs, "/log")
+          end
+
+          test "onto a directory returns :eisdir error" do
+            {:ok, fs} = VFS.write_file(fresh(), "/dir/x", "y")
+            assert {:error, %Error{kind: :eisdir}} = VFS.append_file(fs, "/dir", "no")
+          end
+
+          test "a backend that lists :append honours append: true on write_file" do
+            {:ok, fs} = VFS.write_file(fresh(), "/log", "one")
+
+            if :append in VFS.capabilities(fs) do
+              {:ok, fs} = VFS.Mountable.write_file(fs, "/log", "two", append: true)
+              {:ok, fs} = VFS.Mountable.write_file(fs, "/new", "n", append: true)
+              assert {:ok, "onetwo", fs} = VFS.read_file(fs, "/log")
+              assert {:ok, "n", _fs} = VFS.read_file(fs, "/new")
+            end
+          end
+        end
       end
 
       if :mkdir in @__backend_caps__ do
@@ -417,6 +450,7 @@ defmodule VFS.ConformanceCase do
           unless :write in @__backend_caps__ do
             for {result, _} <- [
                   {VFS.write_file(fs, "/x", ""), :write_file},
+                  {VFS.append_file(fs, "/x", ""), :append_file},
                   {VFS.mkdir(fs, "/d"), :mkdir},
                   {VFS.rm(fs, "/x"), :rm}
                 ] do
@@ -434,6 +468,26 @@ defmodule VFS.ConformanceCase do
               fs = fresh()
               {:ok, fs} = VFS.write_file(fs, "/blob", bytes)
               {:ok, ^bytes, _fs} = VFS.read_file(fs, "/blob")
+            end
+          end
+        end
+
+        property "appended chunks read back as their concatenation" do
+          if writable?() do
+            check all chunks <- StreamData.list_of(binary(max_length: 12), max_length: 8),
+                      max_runs: 50 do
+              fs =
+                Enum.reduce(chunks, fresh(), fn chunk, fs ->
+                  {:ok, fs} = VFS.append_file(fs, "/log", chunk)
+                  fs
+                end)
+
+              expected = IO.iodata_to_binary(chunks)
+
+              case chunks do
+                [] -> assert {false, _fs} = VFS.exists?(fs, "/log")
+                _ -> assert {:ok, ^expected, _fs} = VFS.read_file(fs, "/log")
+              end
             end
           end
         end

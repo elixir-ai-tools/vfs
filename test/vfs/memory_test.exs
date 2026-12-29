@@ -19,9 +19,9 @@ defmodule VFS.MemoryTest do
   end
 
   describe "capabilities" do
-    test "reports :read and :write" do
+    test "reports :read, :write, :mkdir and :append" do
       caps = VFS.capabilities(VFS.Memory.new())
-      assert MapSet.equal?(caps, MapSet.new([:read, :write, :mkdir]))
+      assert MapSet.equal?(caps, MapSet.new([:read, :write, :mkdir, :append]))
     end
   end
 

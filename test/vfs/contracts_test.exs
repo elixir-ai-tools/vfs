@@ -489,6 +489,85 @@ defmodule VFS.ContractsTest do
   end
 
   # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: append_file/3 = read then write, whatever the backend
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # Memory lists `:append` and takes the one-step path; AppService does
+  # not and takes the fallback. A caller must not be able to tell which
+  # ran, on one mount or through a mount table.
+  describe "append_file/3 — same result with and without :append" do
+    property "any interleaving of appends and writes matches a plain map of binaries" do
+      check all ops <-
+                  list_of(
+                    tuple(
+                      {member_of([:append, :write]),
+                       member_of(["/a", "/d/b", "/svc/a", "/svc/d/b"]), binary(max_length: 8)}
+                    ),
+                    max_length: 20
+                  ),
+                max_runs: 100 do
+        {fs, model} =
+          Enum.reduce(ops, {mixed_mounts(), %{}}, fn
+            {:append, path, bytes}, {fs, model} ->
+              {:ok, fs} = VFS.append_file(fs, path, bytes)
+              {fs, Map.update(model, path, bytes, &(&1 <> bytes))}
+
+            {:write, path, bytes}, {fs, model} ->
+              {:ok, fs} = VFS.write_file(fs, path, bytes)
+              {fs, Map.put(model, path, bytes)}
+          end)
+
+        for {path, expected} <- model do
+          assert {:ok, ^expected, _} = VFS.read_file(fs, path)
+        end
+      end
+    end
+
+    test "Memory lists :append, AppService does not" do
+      assert :append in VFS.capabilities(VFS.Memory.new())
+      refute :append in VFS.capabilities(VFS.Test.AppService.new())
+    end
+
+    test "a read-only mount refuses with :erofs, for a present and a missing file" do
+      fs = mixed_mounts()
+      assert {:error, %VFS.Error{kind: :erofs, mount: "/ro"}} = VFS.append_file(fs, "/ro/a", "x")
+      assert {:error, %VFS.Error{kind: :erofs, mount: "/ro"}} = VFS.append_file(fs, "/ro/new", "x")
+    end
+
+    test "a path no mount owns returns :enoent" do
+      assert {:error, %VFS.Error{kind: :enoent}} = VFS.append_file(VFS.new(), "/x", "y")
+    end
+
+    # Backends ignore options they do not know, so passing `append: true`
+    # to one without `:append` would replace the file. The mount table
+    # knows the capability and must refuse rather than forward it.
+    test "a mount table refuses append: true for a mount without :append, file untouched" do
+      {:ok, fs} = VFS.write_file(mixed_mounts(), "/svc/f", "keep")
+
+      assert {:error, %VFS.Error{kind: :enotsup, path: "/svc/f", mount: "/svc"}} =
+               VFS.write_file(fs, "/svc/f", "lost", append: true)
+
+      assert {:ok, "keep", _} = VFS.read_file(fs, "/svc/f")
+
+      assert {:error, %VFS.Error{kind: :enoent}} =
+               VFS.write_file(VFS.new(), "/f", "x", append: true)
+    end
+
+    test "append: true reaches an :append backend through nested mount tables" do
+      inner =
+        VFS.new()
+        |> VFS.mount("/svc", VFS.Test.AppService.new())
+        |> VFS.mount("/", VFS.Memory.new())
+
+      fs = VFS.new() |> VFS.mount("/n", inner)
+
+      {:ok, fs} = VFS.write_file(fs, "/n/f", "a", append: true)
+      {:ok, fs} = VFS.write_file(fs, "/n/f", "b", append: true)
+      assert {:ok, "ab", _} = VFS.read_file(fs, "/n/f")
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
   # CONTRACT: readdir listings never contain duplicate names
   # ─────────────────────────────────────────────────────────────────────
   #
@@ -891,7 +970,7 @@ defmodule VFS.ContractsTest do
     paths -- bad
   end
 
-  # Two writable backends of different kinds and a read-only one.
+  # An `:append` backend, one without it, and a read-only one.
   defp mixed_mounts do
     VFS.new()
     |> VFS.mount("/", VFS.Memory.new())

@@ -208,7 +208,7 @@ defimpl VFS.Mountable, for: VFS.Memory do
     end
   end
 
-  def write_file(%Memory{} = mem, path, content, _opts) when is_binary(content) do
+  def write_file(%Memory{} = mem, path, content, opts) when is_binary(content) do
     p = VFS.Path.normalize(path)
 
     cond do
@@ -220,6 +220,11 @@ defimpl VFS.Mountable, for: VFS.Memory do
 
       true ->
         now = DateTime.utc_now()
+
+        content =
+          if Keyword.get(opts, :append, false),
+            do: Map.get(mem.tree, p, "") <> content,
+            else: content
 
         {:ok,
          %{
@@ -287,7 +292,7 @@ defimpl VFS.Mountable, for: VFS.Memory do
     end
   end
 
-  def capabilities(_), do: MapSet.new([:read, :write, :mkdir])
+  def capabilities(_), do: MapSet.new([:read, :write, :mkdir, :append])
 
   # ── helpers ──
 

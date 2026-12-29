@@ -9,12 +9,12 @@ defmodule VFS do
   `%VFS{}` for namespacing.
 
   The data-flow ops in this module — `read_file/2`, `stream_read/3`,
-  `write_file/4`, `mkdir/3`, `rm/3`, `walk/3`, `materialize/2` — are
-  wrapped in `:telemetry.span/3` so consumers can attach OpenTelemetry,
-  log, or metric handlers. The cheap lookups (`exists?/2`, `stat/2`,
-  `readdir/2`, `capabilities/1`, `capabilities_at/2`) are not
-  instrumented. The "Telemetry events" section below is the full, exact
-  contract.
+  `write_file/4`, `append_file/3`, `mkdir/3`, `rm/3`, `walk/3`,
+  `materialize/2` — are wrapped in `:telemetry.span/3` so consumers can
+  attach OpenTelemetry, log, or metric handlers. The cheap lookups
+  (`exists?/2`, `stat/2`, `readdir/2`, `capabilities/1`,
+  `capabilities_at/2`) are not instrumented. The "Telemetry
+  events" section below is the full, exact contract.
 
   ## Quick tour
 
@@ -38,6 +38,7 @@ defmodule VFS do
     * `[:vfs, :read_file, :start | :stop | :exception]`
     * `[:vfs, :stream_read, :start | :stop | :exception]`
     * `[:vfs, :write_file, :start | :stop | :exception]`
+    * `[:vfs, :append_file, :start | :stop | :exception]`
     * `[:vfs, :mkdir, :start | :stop | :exception]`
     * `[:vfs, :rm, :start | :stop | :exception]`
     * `[:vfs, :walk, :start | :stop]`         (terminal — emitted on enumeration end)
@@ -46,6 +47,9 @@ defmodule VFS do
 
   Metadata always includes `%{impl: <impl module>}`. Errors land in the
   `:stop` event metadata as `%{error: %VFS.Error{...}}`.
+
+  `append_file/3` is a composition of protocol ops; it emits its own
+  event only, not the events of the read and write it is made of.
   """
 
   alias VFS.Error
@@ -204,6 +208,62 @@ defmodule VFS do
         end
       end
     )
+  end
+
+  @doc """
+  Add `content` to the end of the file at `path`, creating the file if it
+  is missing.
+
+  A backend that lists the `:append` capability at `path` does this in one
+  `write_file/4` call. For any other backend it is a read followed by a
+  write of the whole file, so the result is the same and the cost is the
+  file size.
+
+  Telemetry: `[:vfs, :append_file, :start | :stop]` with
+  `%{path, impl, bytes}`, where `bytes` is the size of `content`.
+
+  ## Examples
+
+      iex> mem = VFS.Memory.new(%{"/log" => "one\\n"})
+      iex> {:ok, mem} = VFS.append_file(mem, "/log", "two\\n")
+      iex> {:ok, mem} = VFS.append_file(mem, "/new", "first\\n")
+      iex> {:ok, "one\\ntwo\\n", mem} = VFS.read_file(mem, "/log")
+      iex> {:ok, "first\\n", _mem} = VFS.read_file(mem, "/new")
+      iex> :ok
+      :ok
+  """
+  @spec append_file(Mountable.t(), String.t(), binary) ::
+          {:ok, Mountable.t()} | {:error, Error.t()}
+  def append_file(impl, path, content) when is_binary(content) do
+    span(
+      :append_file,
+      %{path: path, impl: impl_module(impl), bytes: byte_size(content)},
+      fn ->
+        case append(impl, path, content) do
+          {:ok, _} = ok -> {ok, %{}, %{}}
+          {:error, %Error{} = err} -> {{:error, err}, %{}, %{error: err}}
+        end
+      end
+    )
+  end
+
+  defp append(impl, path, content) do
+    # `in`, not `MapSet.member?/2`: dialyzer on OTP 28 loses the set's
+    # opacity across the spec'd `capabilities_at/2` call and rejects the latter.
+    if :append in capabilities_at(impl, path) do
+      Mountable.write_file(impl, path, content, append: true)
+    else
+      case Mountable.stream_read(impl, path, []) do
+        {:ok, stream, impl} ->
+          Mountable.write_file(impl, path, IO.iodata_to_binary([Enum.to_list(stream), content]), [])
+
+        {:error, %Error{kind: :enoent}} ->
+          Mountable.write_file(impl, path, content, [])
+
+        {:error, %Error{}} = error ->
+          error
+      end
+    end
   end
 
   @doc """
@@ -633,8 +693,19 @@ defimpl VFS.Mountable, for: VFS do
     end)
   end
 
+  # A backend ignores options it does not know, so `append: true` sent to
+  # one without `:append` would replace the file. Refuse it here, where the
+  # capability is known.
   def write_file(%VFS{} = vfs, path, content, opts) do
-    delegate_mutation(vfs, path, :write_file, [content, opts])
+    p = VFS.Path.normalize(path)
+
+    with true <- Keyword.get(opts, :append, false),
+         {:ok, mp, sub, backend} <- VFS.__resolve__(vfs, p),
+         false <- :append in VFS.capabilities_at(backend, sub) do
+      {:error, Error.new(:enotsup, path: p, mount: mp)}
+    else
+      _ -> delegate_mutation(vfs, p, :write_file, [content, opts])
+    end
   end
 
   def mkdir(%VFS{} = vfs, path, opts) do

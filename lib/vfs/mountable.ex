@@ -53,6 +53,9 @@ defprotocol VFS.Mountable do
                   imply `mkdir/3`; flat-keyed backends like S3 / postgres
                   support `:write` without `:mkdir`.)
     * `:mkdir`  — `mkdir/3` works (the backend models empty directories).
+    * `:append` — `write_file/4` honours `append: true`. Callers use
+                  `VFS.append_file/3`, which checks for this before it
+                  sends the option and otherwise reads and rewrites.
     * `:lazy`   — `materialize/2` does meaningful work (the backend has
                   a cache that can be pre-warmed).
     * `:native_walk`        — `walk/3` is implemented natively (faster than
@@ -63,6 +66,7 @@ defprotocol VFS.Mountable do
           :read
           | :write
           | :mkdir
+          | :append
           | :native_walk
           | :native_stream_read
           | :lazy
@@ -168,7 +172,14 @@ defprotocol VFS.Mountable do
 
   Success returns the updated impl. Read-only wrappers should return `:erofs`;
   backends that fundamentally cannot write should return `:enotsup`.
-  Options are reserved for future use.
+
+  Options:
+
+    * `:append` — when `true`, add `content` to the end of the file
+      (creating it if missing) instead of replacing it. Only a backend
+      that lists the `:append` capability honours this; any other ignores
+      the option and replaces the file, which is why callers go through
+      `VFS.append_file/3` and never send it unchecked.
   """
   @spec write_file(t, path, binary, keyword) :: {:ok, t} | {:error, VFS.Error.t()}
   def write_file(impl, path, content, opts)

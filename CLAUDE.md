@@ -99,7 +99,7 @@ Things that are explicitly **not** protocol ops:
 - `grep`, `glob`, `find`, `cp`, `mv` — out of the core. Either consumer code or a future companion package. The library is a filesystem abstraction; search and composition are layers above.
 - `lstat`, `readlink`, `symlink`, `link` — no v1 backend uses these. Add when there's a real consumer.
 - `chmod` — no real consumer yet. Memory tracks modes internally if needed; lift to a separate `VFS.Permissioned` protocol if a future backend cares.
-- `append_file` — composable from `read_file + write_file` at the consumer.
+- `append_file` — a `VFS` helper (`VFS.append_file/3`, since 0.1.1), not a protocol op. Pushdown goes through the `:append` capability: a backend that lists it honours `append: true` on `write_file/4`; for any other the helper reads and rewrites. Never send `append: true` to a backend unchecked — one that does not know the option replaces the file.
 - `hash`, `diff` — deferred to optional secondary protocols if patterns recur.
 - `%VFS.Match{}` or any op-specific result struct — plain tuples in consumer code; named types are a consumer-side concern.
 
@@ -107,7 +107,7 @@ Backend-specific perf optimizations (e.g. an exgit pack-internal scanner) live i
 
 ## Capabilities
 
-`capabilities/1` returns `MapSet.t(atom)`. Documented atoms: `:read`, `:write`, `:mkdir` (write does not imply mkdir — flat-keyed backends like S3 support `:write` without it), `:native_walk`, `:native_stream_read`, `:lazy`. Don't introduce new ones without a concrete consumer that needs to branch on them.
+`capabilities/1` returns `MapSet.t(atom)`. Documented atoms: `:read`, `:write`, `:mkdir` (write does not imply mkdir — flat-keyed backends like S3 support `:write` without it), `:append` (`write_file/4` honours `append: true`; added in 0.1.1 for the `lua` package, see issue #4), `:native_walk`, `:native_stream_read`, `:lazy`. Don't introduce new ones without a concrete consumer that needs to branch on them.
 
 `capabilities/1` of a mount table is the intersection across its mounts. To ask about one path — "does the mount that owns this accept writes?" — use `VFS.capabilities_at/2`.
 
@@ -122,6 +122,7 @@ VFS is a hot-path dep in agent loops. Observability is non-optional. Every publi
 | `[:vfs, :read_file, _]` | `%{path, impl}` | `%{duration, bytes}` |
 | `[:vfs, :stream_read, _]` | `%{path, impl, opts}` | `%{duration}` (open only; per-chunk not emitted) |
 | `[:vfs, :write_file, _]` | `%{path, impl, bytes}` | `%{duration}` |
+| `[:vfs, :append_file, _]` | `%{path, impl, bytes}` | `%{duration}` |
 | `[:vfs, :mkdir, _]` | `%{path, impl, opts}` | `%{duration}` |
 | `[:vfs, :rm, _]` | `%{path, impl, opts}` | `%{duration}` |
 | `[:vfs, :walk, _]` | `%{root, impl, opts}` | `%{duration, entries}` (terminal — emitted on enumeration end) |
@@ -129,6 +130,8 @@ VFS is a hot-path dep in agent loops. Observability is non-optional. Every publi
 | `[:vfs, :cache, :hit]` / `[:vfs, :cache, :miss]` | `%{path, impl}` | `%{}` |
 
 On error the `:stop` event metadata also includes `%{error: %VFS.Error{...}}`.
+
+`append_file` is a composition; it emits only its own event, not those of the read and write inside it.
 
 Rules:
 

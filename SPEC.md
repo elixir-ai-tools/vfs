@@ -26,7 +26,9 @@ A new library that replaces `feat/mountable-virtual-filesystem-core` in `just_ba
 > | Read/write protocol | Single combined protocol; not split. Read-only-ness is a `capabilities/1` property. |
 > | Runtime deps | `:telemetry` only (effectively-stdlib in Elixir; required for the agent-loop observability story). |
 > **Amended 2026-12-29** (0.1.1, issue #4): additions to the `VFS` helper layer, none to the protocol's ten callbacks.
+> (1) `VFS.append_file/3`, with a new `:append` capability: a backend that lists it honours `append: true` on `write_file/4`, any other gets a read-then-write fallback. It is a capability and not a callback because third-party impls exist and a new callback would crash on them; it is not a bare option because backends ignore unknown options and would replace the file. The mount table refuses `append: true` with `:enotsup` for a mount without the capability.
 > (3) `VFS.capabilities_at/2`: the capabilities of the mount that owns a path.
+> New telemetry event `[:vfs, :append_file, _]`.
 >
 > | Cut from v0.1 protocol | `lstat`, `readlink`, `symlink`, `link`, `chmod`, `append_file` — no v1 backend uses them; YAGNI. Add when there's a real consumer. |
 > | `VFS.Git` | **Not in this library.** Lives as `defimpl VFS.Mountable, for: Exgit.Repository` inside `:exgit`. |
@@ -262,7 +264,7 @@ sketched `lstat`, `readlink`, `read_file`-as-callback, `append_file`,
 `chmod`, `symlink`, and `link`; all were cut before 0.1 (no v1 backend used
 them — see the decision table).
 
-Backends that don't support an op return `{:error, %VFS.Error{kind: :enotsup}}`. `capabilities/1` reports the set so callers can avoid trying. Capability atoms: `:read`, `:write`, `:mkdir` (write does not imply mkdir — flat-keyed backends like S3 support `:write` without it), plus pushdown/streaming markers `:native_walk`, `:native_stream_read`, and `:lazy` (the impl benefits from `materialize/2` before bulk reads).
+Backends that don't support an op return `{:error, %VFS.Error{kind: :enotsup}}`. `capabilities/1` reports the set so callers can avoid trying. Capability atoms: `:read`, `:write`, `:mkdir` (write does not imply mkdir — flat-keyed backends like S3 support `:write` without it), `:append` (since 0.1.1: `write_file/4` honours `append: true`; reached through `VFS.append_file/3`), plus pushdown/streaming markers `:native_walk`, `:native_stream_read`, and `:lazy` (the impl benefits from `materialize/2` before bulk reads).
 
 ### Skeleton macro for impl authors
 

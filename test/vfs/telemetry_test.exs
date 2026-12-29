@@ -19,7 +19,8 @@ defmodule VFS.TelemetryTest do
          [:vfs, :walk],
          [:vfs, :materialize],
          [:vfs, :mkdir],
-         [:vfs, :rm]
+         [:vfs, :rm],
+         [:vfs, :append_file]
        ])}
   end
 
@@ -85,6 +86,25 @@ defmodule VFS.TelemetryTest do
 
     assert_received {:telemetry, [:vfs, :rm, :start], _, _}
     assert_received {:telemetry, [:vfs, :rm, :stop], _, _}
+  end
+
+  test "append_file emits :start with bytes and :stop, and nothing for its inner read and write" do
+    fs = VFS.new() |> VFS.mount("/", VFS.Test.AppService.new(%{"/a" => "x"}))
+    {:ok, _} = VFS.append_file(fs, "/a", "abc")
+
+    assert_received {:telemetry, [:vfs, :append_file, :start], %{system_time: _},
+                     %{path: "/a", impl: VFS, bytes: 3}}
+
+    assert_received {:telemetry, [:vfs, :append_file, :stop], %{duration: _}, %{path: "/a"}}
+    refute_received {:telemetry, [:vfs, :read_file, _], _, _}
+    refute_received {:telemetry, [:vfs, :write_file, _], _, _}
+  end
+
+  test "append_file puts the error in :stop metadata" do
+    {:error, _} = VFS.append_file(VFS.new(), "/a", "abc")
+
+    assert_received {:telemetry, [:vfs, :append_file, :stop], %{duration: _},
+                     %{error: %VFS.Error{kind: :enoent}}}
   end
 
   test "lazy backend emits :cache, :miss on first read and :cache, :hit on second" do
