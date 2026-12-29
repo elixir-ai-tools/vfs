@@ -10,11 +10,12 @@ defmodule VFS do
 
   The data-flow ops in this module — `read_file/2`, `stream_read/3`,
   `write_file/4`, `rename/3`, `mkdir/3`, `rm/3`, `walk/3`,
-  `materialize/2` — are wrapped in `:telemetry.span/3` so consumers can
-  attach OpenTelemetry, log, or metric handlers. The cheap lookups
-  (`exists?/2`, `stat/2`, `readdir/2`, `capabilities/1`) are not
-  instrumented. The "Telemetry events" section below is the full, exact
-  contract.
+  `materialize/2`, `contents/2`, `diff/3` — are wrapped in
+  `:telemetry.span/3` so consumers can attach OpenTelemetry, log, or
+  metric handlers. The cheap lookups (`exists?/2`, `stat/2`,
+  `readdir/2`, `capabilities/1`, `capabilities_at/2`,
+  `has_capabilities_at?/3`) are not instrumented. The "Telemetry events"
+  section below is the full, exact contract.
 
   ## Quick tour
 
@@ -31,6 +32,53 @@ defmodule VFS do
   its success tuple. Threading it forward preserves lazy backend caches.
   See `VFS.Mountable` for the full contract.
 
+  ## Synthetic directories
+
+  A path that has a mount below it is a directory, whether or not any
+  backend has an entry there: with a mount at `/x/y`, `/x` is a
+  directory containing `y`. Every op agrees on that:
+
+      iex> fs = VFS.new() |> VFS.mount("/", VFS.Memory.new()) |> VFS.mount("/x/y", VFS.Memory.new(%{"/k" => "K"}))
+      iex> {:ok, %VFS.Stat{type: :directory}, _} = VFS.stat(fs, "/x")
+      iex> {:ok, ["y"], _} = VFS.readdir(fs, "/x")
+      iex> {:error, %VFS.Error{kind: :eisdir}} = VFS.read_file(fs, "/x")
+      iex> {:error, %VFS.Error{kind: :eisdir}} = VFS.write_file(fs, "/x", "boom")
+      iex> {:error, %VFS.Error{kind: :eexist}} = VFS.mkdir(fs, "/x")
+      iex> {:ok, _} = VFS.mkdir(fs, "/x", parents: true)
+      iex> {:error, %VFS.Error{kind: :eisdir}} = VFS.rm(fs, "/x")
+      iex> {:error, %VFS.Error{kind: :exdev}} = VFS.rm(fs, "/x", recursive: true)
+      iex> :ok
+      :ok
+
+  The mount wins over the backend above it. A *file* at `/x` in the
+  outer backend is shadowed by a mount at `/x/y`, exactly as a file at
+  `/x/y/old` would be: it is not listed by `walk/3`, not readable, and
+  not removable through the mount table until the mount is removed. A
+  real *directory* at `/x` in the outer backend merges with the
+  synthetic one (`readdir/2` lists both sets of names).
+
+  Four consequences worth knowing before relying on this:
+
+    * **A shadowed file still occupies its backend.** With a backend
+      file at `/x` and a mount at `/x/y`, `/x` stats as a directory and
+      `mkdir(fs, "/x", parents: true)` succeeds — but creating `/x/new`
+      is `:enotdir`, because the outer backend still holds a file at
+      `/x` and nothing reachable through the table can remove it. Only
+      `umount/2` of the mounts below clears it. Mount below a path the
+      outer backend holds as a file only if that is what you want.
+    * **A synthetic directory no mount covers cannot hold anything
+      else.** With a mount at `/x/y` and none at `/` or `/x`, `/x` is a
+      directory, but `write_file/4` and `mkdir/3` of `/x/new` are
+      `:enoent`, with or without `parents: true`: there is no backend
+      to put it in. Mount one at `/` or `/x` first.
+    * **The table answers before the covering mount does.** On a
+      synthetic directory under a read-only mount, `write_file/4` is
+      `:eisdir` and `rm/3` is `:eisdir` / `:exdev`, not `:erofs`.
+    * **`rm(fs, "/", recursive: true)` is `:exdev`** on any table with a
+      mount below the root. To clear a workspace, remove each mount's
+      contents: `readdir/2` the root and `rm/3` what it lists, mount by
+      mount.
+
   ## Telemetry events
 
   All under the `[:vfs, _, _]` prefix:
@@ -43,6 +91,8 @@ defmodule VFS do
     * `[:vfs, :rm, :start | :stop | :exception]`
     * `[:vfs, :walk, :start | :stop]`         (terminal — emitted on enumeration end)
     * `[:vfs, :materialize, :start | :stop | :exception]`
+    * `[:vfs, :contents, :start | :stop | :exception]`
+    * `[:vfs, :diff, :start | :stop | :exception]`
     * `[:vfs, :cache, :hit | :miss]`          (emitted by lazy backends themselves)
 
   Metadata always includes `%{impl: <impl module>}`. Errors land in the
@@ -50,6 +100,15 @@ defmodule VFS do
 
   `rename/3` is a composition of protocol ops; it emits its own event
   only, not the events of the read, write and remove it is made of.
+
+  `contents/2` and `diff/3` are compositions of `walk/3` and
+  `stream_read/3`, but emit only their own event — one span per call,
+  not one per file. `[:vfs, :contents, :stop]` measures
+  `%{duration, files, bytes}`; `[:vfs, :diff, :stop]` measures
+  `%{duration, added, changed, removed, bytes}`, where `bytes` is the
+  bytes read. `diff/3` metadata carries `:impl` (the `later` side) and
+  `:before_impl`.
+  On error their counts are `0`.
   """
 
   alias VFS.Error
@@ -60,6 +119,19 @@ defmodule VFS do
   @type mount :: {VPath.t(), Mountable.t()}
 
   @type t :: %__MODULE__{mounts: [mount]}
+
+  @typedoc "A limit for `contents/2` and `diff/3`: a count, or `:infinity` for none."
+  @type bound :: non_neg_integer() | :infinity
+
+  @typedoc """
+  What `diff/3` reports, by absolute path. `:added` and `:changed` carry
+  the *new* contents; `:removed` is sorted. Directories never appear.
+  """
+  @type diff :: %{
+          added: %{String.t() => binary},
+          changed: %{String.t() => binary},
+          removed: [String.t()]
+        }
 
   defstruct mounts: []
 
@@ -100,6 +172,7 @@ defmodule VFS do
 
     mp = VPath.normalize(mountpoint)
     others = Enum.reject(vfs.mounts, fn {p, _} -> p == mp end)
+    # BYTE length, not String.length/1: __synthetic_dir__/2's early exit depends on it.
     sorted = [{mp, backend} | others] |> Enum.sort_by(fn {p, _} -> -byte_size(p) end)
     %{vfs | mounts: sorted}
   end
@@ -139,6 +212,10 @@ defmodule VFS do
   `stream_read/3` directly when you need `:chunk_size`, `:byte_range`, or
   `:line_range` options.
 
+  A directory is `:eisdir`. In a mount table that includes any path
+  with a mount below it (a synthetic directory — see the moduledoc),
+  even where the backend above holds a file at that path.
+
   ## Examples
 
       iex> mem = VFS.Memory.new(%{"/hello.txt" => "hello"})
@@ -164,6 +241,10 @@ defmodule VFS do
   @doc """
   Open `path` for streaming read. See `VFS.Mountable.stream_read/3`.
 
+  A directory is `:eisdir` — in a mount table, including a synthetic
+  directory (a path with a mount below it; see the moduledoc), which
+  the table refuses without consulting any backend.
+
   ## Examples
 
       iex> mem = VFS.Memory.new(%{"/hello.txt" => "hello\\nworld\\n"})
@@ -186,6 +267,10 @@ defmodule VFS do
   Write `content` to `path`.
 
   Returns the updated filesystem state; thread it into subsequent calls.
+
+  Writing onto a directory is `:eisdir`. In a mount table, a path with
+  a mount below it is a directory too (see "Synthetic directories" in
+  the moduledoc), whatever the backend above holds there.
 
   ## Examples
 
@@ -326,6 +411,19 @@ defmodule VFS do
 
   Pass `parents: true` for `mkdir -p` behavior.
 
+  An existing directory is `:eexist`, or a success no-op with
+  `parents: true`. In a mount table, a path with a mount below it (see
+  "Synthetic directories" in the moduledoc) is an existing directory:
+  nothing is created in any backend.
+
+  A synthetic directory also counts as an existing parent: when `/x`
+  exists only because of a mount at `/x/y`, `mkdir(fs, "/x/new")`
+  succeeds without `parents: true` — provided a writable mount covers
+  `/x` to hold the new directory. Otherwise it fails as that mount, or
+  the lack of one, dictates: `:enoent` when no mount covers `/x`,
+  `:erofs` under a read-only one, and `:enotdir` when the covering
+  backend holds a *file* at `/x` (shadowed by the mount below it).
+
   ## Examples
 
       iex> mem = VFS.Memory.new()
@@ -348,7 +446,22 @@ defmodule VFS do
   @doc """
   Remove `path`.
 
-  Pass `recursive: true` to remove a directory tree.
+  Pass `recursive: true` to remove a directory tree. Without it, a
+  directory is `:eisdir`.
+
+  ## Mount tables
+
+  A removal never crosses a mount boundary. When a mount sits below
+  `path` (a synthetic directory — see the moduledoc), `recursive: true`
+  returns `:exdev` and **removes nothing**: the tree spans several
+  backends, the removal cannot be atomic, and the mounts themselves
+  cannot be removed by `rm/3` at all — reporting success would claim a
+  directory is gone while `stat/2` still finds it. Remove the contents
+  of each mount separately (and `umount/2` what should disappear).
+
+  `rm(fs, mountpoint, recursive: true)` on a mountpoint with no mount
+  below it is handed to that backend as a removal of its root: the
+  backend's contents go, the mountpoint itself remains a directory.
 
   ## Examples
 
@@ -372,6 +485,10 @@ defmodule VFS do
   @doc """
   Return whether `path` exists, plus the possibly cache-updated state.
 
+  In a mount table, a path with a mount below it (a synthetic directory
+  — see the moduledoc) exists, whether or not any backend has an entry
+  there.
+
   ## Examples
 
       iex> mem = VFS.Memory.new(%{"/note.txt" => "hi"})
@@ -384,6 +501,17 @@ defmodule VFS do
 
   @doc """
   Return metadata for `path`.
+
+  ## Mount tables
+
+  A path with a mount below it (a synthetic directory — see the
+  moduledoc) is always `{:ok, %VFS.Stat{type: :directory}, fs}`. If the
+  backend above also holds a directory there, its stat is returned.
+  Anything else the backend says is **replaced** by a synthetic stat
+  (`size: 0`, `mode: nil`, `mtime` the Unix epoch): a file there is
+  shadowed, and a backend *error* — `:eacces`, `:eio`, not only
+  `:enoent` — is not reported, because the directory exists regardless
+  of that backend. `readdir/2` does still surface such errors.
 
   ## Examples
 
@@ -403,6 +531,14 @@ defmodule VFS do
   a `Stream` for paginated or unbounded ones. Treat it as an Enumerable
   — `Enum.to_list/1` only when you know the listing is bounded,
   `Stream.take/2` when you don't. See `VFS.Mountable.readdir/2`.
+
+  In a mount table, a path with a mount below it (a synthetic directory
+  — see the moduledoc) lists the mount names beneath it, merged with the
+  backend's own entries when the backend above holds a directory there.
+  A backend that holds nothing there, or a file (`:enoent` / `:enotdir`),
+  contributes nothing; any other backend error (`:eacces`, `:eio`) is
+  returned, since answering with the mount names alone would silently
+  drop real entries.
   """
   @spec readdir(Mountable.t(), String.t()) ::
           {:ok, Enumerable.t(String.t()), Mountable.t()} | {:error, Error.t()}
@@ -444,9 +580,156 @@ defmodule VFS do
   def capabilities(impl), do: Mountable.capabilities(impl)
 
   @doc """
+  Return the capability set of the backend that owns `path`.
+
+  For a mount table this is the mount `path` routes to (followed through
+  nested mount tables), where `capabilities/1` gives only what every mount
+  shares. For any other impl it is `capabilities/1`.
+
+  A path no mount owns is answered by what the mount table itself does
+  there:
+
+    * a synthetic directory (an ancestor of a mountpoint, which
+      `exists?/2`, `stat/2` and `readdir/2` answer for) has exactly
+      `:read`;
+    * any other path has no capabilities at all.
+
+  A path that a mount owns is answered by that mount, also when it is an
+  ancestor of a deeper mountpoint. Such a path is a directory the mount
+  table answers for at any level of nesting, so its answer always
+  includes `:read`, even when the owning mount (a nested mount table
+  with nothing there) has none; `:write` is never added.
+
+  This is the form for inspecting the whole set. To gate one operation,
+  `has_capabilities_at?/3` is the usual call:
+  `VFS.has_capabilities_at?(fs, path, :write)`.
+
+  The answer says whether the mount accepts the operation, not that it
+  will succeed (the path may be a directory). It holds for the exact
+  filesystem value checked, not for one re-mounted afterwards.
+
+  `path` is normalized like in every other helper; one that is not an
+  absolute path raises `ArgumentError`, whatever the impl.
+
+  ## Examples
+
+      iex> fs = VFS.new() |> VFS.mount("/data/tmp", VFS.Memory.new())
+      iex> :write in VFS.capabilities_at(fs, "/data/tmp/scratch")
+      true
+      iex> VFS.capabilities_at(fs, "/data")
+      MapSet.new([:read])
+      iex> VFS.capabilities_at(fs, "/elsewhere")
+      MapSet.new([])
+      iex> VFS.capabilities_at(VFS.Memory.new(), "/f") == VFS.capabilities(VFS.Memory.new())
+      true
+  """
+  @spec capabilities_at(Mountable.t(), String.t()) :: MapSet.t(Mountable.capability())
+  def capabilities_at(impl, path), do: owner_capabilities(impl, VPath.normalize(path))
+
+  defp owner_capabilities(%__MODULE__{} = vfs, path) do
+    owned =
+      case __resolve__(vfs, path) do
+        {:ok, _mp, sub, backend} -> owner_capabilities(backend, sub)
+        :no_mount -> MapSet.new()
+      end
+
+    # The table itself lists and stats a synthetic directory, whatever
+    # the owning mount has there (a nested table may have nothing). It
+    # is never written, so only `:read` is added. `Enum.into/2` and not
+    # `MapSet.put/2`: Dialyzer reports `MapSet.put(owned, :read)` here
+    # as `call_without_opaque`.
+    if __synthetic_dir__(vfs, path), do: Enum.into([:read], owned), else: owned
+  end
+
+  defp owner_capabilities(impl, _path), do: Mountable.capabilities(impl)
+
+  @doc """
+  Return whether the backend that owns `path` has every capability asked
+  for: one capability, or a list of them.
+
+  It is `capabilities_at/2` asked a question, so the two never disagree:
+  the same routing through mounts and nested mount tables, only `:read`
+  for a synthetic directory, nothing for a path no mount owns. An empty
+  list is `true`.
+
+  Like `capabilities_at/2`, the answer says the mount accepts the
+  operation, not that it will succeed, and it holds for the exact
+  filesystem value checked.
+
+  Raises `ArgumentError` if `path` is not an absolute path, or if the
+  third argument is not a capability atom or a proper list of them (`nil`
+  and booleans are not capabilities), so a malformed gate fails loudly
+  where a `false` would read as "not allowed".
+
+  ## Examples
+
+      iex> fs = VFS.new() |> VFS.mount("/data/tmp", VFS.Memory.new())
+      iex> VFS.has_capabilities_at?(fs, "/data/tmp/scratch", :write)
+      true
+      iex> VFS.has_capabilities_at?(fs, "/data/tmp/scratch", [:read, :write, :mkdir])
+      true
+      iex> VFS.has_capabilities_at?(fs, "/data/tmp/scratch", [:write, :lazy])
+      false
+
+  A read-only mount answers `false` for `:write`, as does a synthetic
+  directory, which is all the mount table has at `/data` here; a path no
+  mount owns has nothing, not even `:read`:
+
+      iex> fs = VFS.new() |> VFS.mount("/data/tmp", VFS.Memory.new())
+      iex> VFS.has_capabilities_at?(fs, "/data", :read)
+      true
+      iex> VFS.has_capabilities_at?(fs, "/data", :write)
+      false
+      iex> VFS.has_capabilities_at?(fs, "/elsewhere", :read)
+      false
+      iex> VFS.has_capabilities_at?(fs, "/elsewhere", [])
+      true
+
+      iex> VFS.has_capabilities_at?(VFS.Memory.new(), "/f", "write")
+      ** (ArgumentError) expected a capability atom or a list of capability atoms, got: "write"
+  """
+  @spec has_capabilities_at?(
+          Mountable.t(),
+          String.t(),
+          Mountable.capability() | [Mountable.capability()]
+        ) :: boolean
+  def has_capabilities_at?(impl, path, capabilities) do
+    wanted = capability_list!(capabilities)
+    owned = capabilities_at(impl, path)
+    Enum.all?(wanted, &(&1 in owned))
+  end
+
+  defp capability_list!(capabilities) when is_list(capabilities) do
+    if List.improper?(capabilities) or not Enum.all?(capabilities, &capability_atom?/1) do
+      raise_bad_capabilities!(capabilities)
+    end
+
+    capabilities
+  end
+
+  defp capability_list!(capability) do
+    if capability_atom?(capability), do: [capability], else: raise_bad_capabilities!(capability)
+  end
+
+  defp capability_atom?(term), do: is_atom(term) and term not in [nil, true, false]
+
+  @spec raise_bad_capabilities!(term) :: no_return
+  defp raise_bad_capabilities!(got) do
+    raise ArgumentError,
+          "expected a capability atom or a list of capability atoms, got: #{inspect(got)}"
+  end
+
+  @doc """
   Lazily walk the tree under `root`. Emits `{path, %VFS.Stat{}}` tuples.
   Telemetry: `[:vfs, :walk, :start | :stop]` (terminal — emitted on
   enumeration completion).
+
+  A mount table walks every mount at or below `root` and emits exactly
+  the paths `read_file/2` can reach: an entry another mount covers is
+  dropped, and so is a backend file at a path with a mount below it (a
+  synthetic directory — see the moduledoc), which `stat/2` calls a
+  directory. Synthetic directories themselves are not emitted, even
+  with `include_dirs: true`.
 
   ## Examples
 
@@ -459,6 +742,253 @@ defmodule VFS do
     meta = %{root: root, impl: impl_module(impl), opts: opts}
     inner = Mountable.walk(impl, root, opts)
     instrument_terminal(inner, [:vfs, :walk], meta, :entries)
+  end
+
+  @doc """
+  Read every regular file into a map of absolute path to contents.
+
+  The namespace is exactly the one `walk/3` yields and `read_file/2` can
+  reach: across mounts, with a path shadowed by a longer mount left out.
+  Directories are not listed, so an empty directory does not appear, and
+  neither do symlinks or other non-regular entries.
+
+  The state is threaded back like every other read: the returned impl
+  carries whatever caches the reads filled.
+
+  > #### Only what `walk/3` can list {: .warning}
+  >
+  > The result covers the files `walk/3` yields, and the default `walk/3`
+  > skips a directory whose `readdir/2` fails, without an error. The
+  > files under such a directory are **absent from the result and the
+  > call still succeeds**. A failing `stat/2` is swallowed the same way:
+  > a file whose `stat/2` fails is absent too. A complete-looking map is
+  > not proof that every directory was listable.
+
+  ## Options
+
+  It reads everything into memory, so bound it when the backend may be
+  large (a database, an object store) or unbounded. Each option is a
+  non-negative integer or `:infinity` (the default):
+
+    * `:max_entries` — the most entries `walk/3` may yield, files and
+      directories alike. It counts what the walk yields: a backend with
+      its own `walk/3` that does not honour `include_dirs: true` has
+      only its files counted, and a mount table whose root is not itself
+      mounted does not yield the synthetic directories above its mounts
+      (`/` included).
+    * `:max_files` — the most regular files in the result.
+    * `:max_bytes` — the most bytes to read in total.
+
+  A name that `readdir/2` repeats counts once against `:max_files` and
+  `:max_bytes` but every time against `:max_entries`, so a listing that
+  repeats one name forever is stopped only by `:max_entries`.
+
+  Anything else — a negative or non-integer value, an unknown key, a key
+  given twice, options that are not a keyword list — is
+  `{:error, %VFS.Error{kind: :einval, path: nil}}`.
+
+  ### Which bound guarantees termination
+
+  Against a backend you do not control, set `:max_entries` **and**
+  `:max_bytes` together. Neither is enough alone:
+
+    * `:max_entries` stops any walk that keeps yielding entries. It does
+      not stop a single file whose stream never ends.
+    * `:max_files` stops the call only if regular files keep appearing.
+      An endless tree of directories never reaches it.
+    * `:max_bytes` bounds the bytes read, so it stops a file whose
+      stream keeps producing bytes. By itself it does not bound the
+      traversal: directories and zero-byte files never add to it.
+
+  No bound can stop a backend that never produces anything to count.
+  The known causes are an unbounded listing whose entries are all
+  dropped before they are yielded (shadowed by another mount, or with a
+  `stat/2` that fails), and a file stream that yields empty chunks
+  forever. `walk/3 |> Enum.take/2` hangs on the first of these too.
+
+  ## Errors
+
+  All or nothing: there are no partial results.
+
+    * A bound that is passed fails the call with
+      `%VFS.Error{kind: :einval}` whose `:path` is the entry that crossed
+      it and whose message names the option. A malformed option is also
+      `:einval`; the two are told apart by `:path`, which is `nil` for a
+      malformed option and set for a bound.
+    * An error reading any one file fails the call with that error.
+
+  How `:max_bytes` is enforced: a file whose `stat` size already passes
+  the budget is refused before any of it is read. Otherwise it is read
+  with a `:byte_range` of the remaining budget plus one byte, so a
+  backend that honours `:byte_range` never produces more than one byte
+  over, even when its `stat` under-reports or cannot report a size. The
+  bytes that arrive are counted as well, for a backend that ignores the
+  range — that one can still materialize an oversized chunk before the
+  error.
+
+  ## Telemetry
+
+  `[:vfs, :contents, :start | :stop | :exception]`. `:stop` measures
+  `%{duration, files, bytes}`; on error both counts are `0`, whatever
+  was read before the failure, and the metadata carries `:error`.
+
+  ## Examples
+
+      iex> fs = VFS.new() |> VFS.mount("/", VFS.Memory.new(%{"/a.txt" => "1", "/dir/b.txt" => "2"}))
+      iex> {:ok, contents, _fs} = VFS.contents(fs)
+      iex> contents
+      %{"/a.txt" => "1", "/dir/b.txt" => "2"}
+
+      iex> mem = VFS.Memory.new(%{"/a.txt" => "12345"})
+      iex> {:error, err} = VFS.contents(mem, max_bytes: 4)
+      iex> {err.kind, err.path}
+      {:einval, "/a.txt"}
+
+  The root, `/dir` and the two files are four entries:
+
+      iex> mem = VFS.Memory.new(%{"/a.txt" => "1", "/dir/b.txt" => "2"})
+      iex> {:ok, _contents, _mem} = VFS.contents(mem, max_entries: 4)
+      iex> {:error, err} = VFS.contents(mem, max_entries: 3)
+      iex> err.kind
+      :einval
+  """
+  @spec contents(Mountable.t(), keyword) ::
+          {:ok, %{String.t() => binary}, Mountable.t()} | {:error, Error.t()}
+  def contents(impl, opts \\ []) do
+    span(:contents, %{impl: impl_module(impl), opts: opts}, fn ->
+      with {:ok, bounds} <- bounds(opts),
+           {:ok, files, bytes, _entries, impl2} <- read_all(impl, bounds) do
+        {{:ok, files, impl2}, %{files: map_size(files), bytes: bytes}, %{}}
+      else
+        {:error, %Error{} = err} -> {{:error, err}, %{files: 0, bytes: 0}, %{error: err}}
+      end
+    end)
+  end
+
+  @doc """
+  Say what changed from filesystem `before` to filesystem `later`, by path.
+
+  Returns `{:ok, diff, {before, later}}`. `diff.added` and `diff.changed`
+  map each path to its contents in `later` (the old contents are not
+  carried); `diff.removed` is a sorted list of paths. Applying it to
+  `contents(before)` — drop `removed`, merge `added` and `changed` —
+  gives `contents(later)`. Only regular files are compared, over the
+  same namespace as `contents/2`: a new or removed empty directory is
+  not reported.
+
+  Both impls are threaded back, as a pair in the usual last position,
+  carrying whatever caches the reads filled.
+
+  > #### Only what `walk/3` can list {: .warning}
+  >
+  > Each side is the set of files `walk/3` yields, and the default
+  > `walk/3` skips a directory whose `readdir/2` fails, without an
+  > error. A directory that cannot be listed is **absent from that
+  > side**: if it is unlistable only in `later`, its files are reported
+  > as `removed`; only in `before`, as `added`; in both, changes under
+  > it are **not reported at all**. A failing `stat/2` is swallowed the
+  > same way, so a file whose `stat/2` fails in `later` is reported as
+  > `removed`. An empty diff is not proof that nothing changed under a
+  > directory you cannot list.
+
+  ## Bounds
+
+  `diff/3` lists both sides completely before it reads a byte. Against
+  a backend you do not control, set `:max_entries` **and** `:max_bytes`
+  together. `:max_entries` stops a listing that keeps yielding entries;
+  `:max_bytes` alone never does, because no bytes are read until both
+  listings end, and `:max_files` does only if regular files keep
+  appearing. `:max_entries` alone does not stop a single file whose
+  stream never ends; `:max_bytes` does, once the file produces bytes.
+
+  As in `contents/2`, no bound can stop a backend that never produces
+  anything to count: an unbounded listing whose entries are all dropped
+  before they are yielded (shadowed by another mount, or with a `stat/2`
+  that fails), or a file stream that yields empty chunks forever.
+
+  The options are those of `contents/2`, validated the same way, each a
+  non-negative integer or `:infinity` (the default):
+
+    * `:max_entries` — the most entries `walk/3` may yield on *either*
+      side, files and directories alike. It counts what the walk yields:
+      a backend with its own `walk/3` that does not honour
+      `include_dirs: true` has only its files counted, and a mount table
+      whose root is not itself mounted does not yield the synthetic
+      directories above its mounts (`/` included).
+    * `:max_files` — the most regular files on *either* side.
+    * `:max_bytes` — the most bytes to read in total, both sides
+      together.
+
+  A name that `readdir/2` repeats counts once against `:max_files` and
+  `:max_bytes` but every time against `:max_entries`, so a listing that
+  repeats one name forever is stopped only by `:max_entries`.
+
+  ## What is read
+
+  Sizes are compared before contents. A path in both whose two `stat`
+  sizes differ is `changed` without reading `before`; equal sizes need
+  both files read. Every file of `later` is read, since its contents are
+  either reported or compared. A removed file is never read. So
+  `diff(fs, fs)` reads every file twice, and both reads count against
+  `:max_bytes`.
+
+  The size shortcut never misses a change. It can over-report: when the
+  two sides give different `stat` sizes for the same contents (a backend
+  whose `stat` cannot report a size, next to one that can), the
+  unchanged file is reported as `changed`. Applying the diff is still
+  correct.
+
+  ## Errors
+
+  As `contents/2`: a bound that is passed is `:einval` with the `:path`
+  that crossed it (a malformed option is `:einval` with `path: nil`), an
+  error reading any file on either side fails the call, and there are no
+  partial results.
+
+  ## Telemetry
+
+  `[:vfs, :diff, :start | :stop | :exception]`, with `:impl` (the
+  `later` side) and `:before_impl` in the metadata. `:stop` measures
+  `%{duration, added, changed, removed, bytes}`, `bytes` being the bytes
+  read; on error every count is `0`, whatever was read before the
+  failure, and the metadata carries `:error`.
+
+  ## Examples
+
+      iex> before = VFS.Memory.new(%{"/a.txt" => "1", "/old.txt" => "x"})
+      iex> later = VFS.Memory.new(%{"/a.txt" => "2", "/report.txt" => "ok"})
+      iex> {:ok, diff, {_before, _later}} = VFS.diff(before, later)
+      iex> diff
+      %{added: %{"/report.txt" => "ok"}, changed: %{"/a.txt" => "2"}, removed: ["/old.txt"]}
+
+      iex> fs = VFS.Memory.new(%{"/a.txt" => "1"})
+      iex> {:ok, diff, _} = VFS.diff(fs, fs, max_entries: 2, max_bytes: 2)
+      iex> diff
+      %{added: %{}, changed: %{}, removed: []}
+  """
+  @spec diff(Mountable.t(), Mountable.t(), keyword) ::
+          {:ok, diff(), {Mountable.t(), Mountable.t()}} | {:error, Error.t()}
+  def diff(before, later, opts \\ []) do
+    meta = %{impl: impl_module(later), before_impl: impl_module(before), opts: opts}
+
+    span(:diff, meta, fn ->
+      with {:ok, bounds} <- bounds(opts),
+           {:ok, old, _entries} <- list_files(before, bounds),
+           {:ok, new, _entries} <- list_files(later, bounds),
+           {:ok, diff, bytes, impls} <- compare(old, new, {before, later}, bounds.max_bytes) do
+        counts = %{
+          added: map_size(diff.added),
+          changed: map_size(diff.changed),
+          removed: length(diff.removed),
+          bytes: bytes
+        }
+
+        {{:ok, diff, impls}, counts, %{}}
+      else
+        {:error, %Error{} = err} ->
+          {{:error, err}, %{added: 0, changed: 0, removed: 0, bytes: 0}, %{error: err}}
+      end
+    end)
   end
 
   @doc """
@@ -514,11 +1044,33 @@ defmodule VFS do
     %{vfs | mounts: Enum.map(mounts, &if(elem(&1, 0) == mp, do: {mp, new_backend}, else: &1))}
   end
 
+  # A path is a synthetic directory when a mount sits strictly below it.
+  #
+  # This runs on every dispatched read and mutation, so it leans on the
+  # `mount/3` invariant that mounts are sorted longest-first: a mount
+  # below `path` is strictly longer than `path`, so the scan stops at
+  # the first mount that is not. For the common case — a path at least
+  # as long as every mountpoint — that is one `byte_size/1` comparison
+  # and no allocation.
   @doc false
   @spec __synthetic_dir__(t(), VPath.t()) :: boolean
   def __synthetic_dir__(%__MODULE__{mounts: mounts}, path) do
-    prefix = if path == "/", do: "/", else: path <> "/"
-    Enum.any?(mounts, fn {mp, _} -> mp != path and String.starts_with?(mp, prefix) end)
+    mount_below?(mounts, path, byte_size(path))
+  end
+
+  defp mount_below?([{mp, _} | rest], path, size) when byte_size(mp) > size do
+    below?(mp, path, size) or mount_below?(rest, path, size)
+  end
+
+  defp mount_below?(_mounts, _path, _size), do: false
+
+  # Every other mountpoint is below the root.
+  defp below?(_mp, "/", _size), do: true
+
+  # The byte after the shared prefix must be a separator: `/xy/z` is
+  # not below `/x`.
+  defp below?(mp, path, size) do
+    :binary.at(mp, size) == ?/ and String.starts_with?(mp, path)
   end
 
   @doc false
@@ -539,6 +1091,184 @@ defmodule VFS do
     # contribute "a" — emit it once or readdir lists duplicates.
     |> Enum.uniq()
   end
+
+  # ── contents / diff ───────────────────────────────────────────────────────
+
+  @bound_keys [:max_entries, :max_files, :max_bytes]
+
+  @spec bounds(term) :: {:ok, %{required(atom) => bound()}} | {:error, Error.t()}
+  defp bounds(opts) do
+    # Every pair is checked and no key may repeat: an unknown key is most
+    # likely a typo'd bound, and a repeated one has two answers. Reading
+    # either as "the caller meant unbounded" is the silent wrong answer.
+    if Keyword.keyword?(opts) and Enum.all?(opts, &bound?/1) and unique_keys?(opts) do
+      {:ok, Map.new(@bound_keys, &{&1, Keyword.get(opts, &1, :infinity)})}
+    else
+      message =
+        "options must be a keyword list of :max_entries, :max_files, :max_bytes, each given " <>
+          "once as a non-negative integer (:infinity for no limit); got: #{inspect(opts)}"
+
+      {:error, Error.new(:einval, message: message)}
+    end
+  end
+
+  defp bound?({key, :infinity}) when key in @bound_keys, do: true
+  defp bound?({key, n}) when key in @bound_keys, do: is_integer(n) and n >= 0
+  defp bound?(_), do: false
+
+  defp unique_keys?(opts) do
+    keys = Keyword.keys(opts)
+    keys == Enum.uniq(keys)
+  end
+
+  defp within(_count, :infinity, _option, _path), do: :ok
+  defp within(count, max, _option, _path) when count <= max, do: :ok
+
+  defp within(_count, max, option, path) do
+    {:error,
+     Error.new(:einval, path: path, message: "#{inspect(option)} #{max} exceeded at #{path}")}
+  end
+
+  # Directories are asked for so that `:max_entries` can count them: a
+  # walk that only ever meets directories yields nothing otherwise, and
+  # no bound would see it. Calls the protocol, not `walk/3`, so the
+  # composition emits only its own telemetry span.
+  defp entries(impl), do: Mountable.walk(impl, "/", include_dirs: true)
+
+  # Reads are interleaved with the walk, not run after it, so
+  # `:max_bytes` fires on the first file that crosses it instead of
+  # after the whole tree is listed.
+  defp read_all(impl, bounds) do
+    impl
+    |> entries()
+    |> Enum.reduce_while({:ok, %{}, 0, 0, impl}, fn {path, stat}, {:ok, files, bytes, seen, acc} ->
+      with :ok <- within(seen + 1, bounds.max_entries, :max_entries, path),
+           {:ok, files, bytes, acc} <- read_entry(stat, path, files, bytes, acc, bounds) do
+        {:cont, {:ok, files, bytes, seen + 1, acc}}
+      else
+        {:error, %Error{}} = error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp read_entry(%VFS.Stat{type: :regular} = stat, path, files, bytes, impl, bounds)
+       when not is_map_key(files, path) do
+    with :ok <- within(map_size(files) + 1, bounds.max_files, :max_files, path),
+         {:ok, bin, impl} <- read_bounded(impl, path, stat, bytes, bounds.max_bytes) do
+      {:ok, Map.put(files, path, bin), bytes + byte_size(bin), impl}
+    end
+  end
+
+  # A directory, a non-regular entry, or a path the backend listed twice
+  # (reading it again would count its bytes twice).
+  defp read_entry(_stat, _path, files, bytes, impl, _bounds), do: {:ok, files, bytes, impl}
+
+  defp list_files(impl, bounds) do
+    impl
+    |> entries()
+    |> Enum.reduce_while({:ok, %{}, 0}, fn {path, stat}, {:ok, stats, seen} ->
+      with :ok <- within(seen + 1, bounds.max_entries, :max_entries, path),
+           {:ok, stats} <- list_entry(stat, path, stats, bounds.max_files) do
+        {:cont, {:ok, stats, seen + 1}}
+      else
+        {:error, %Error{}} = error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp list_entry(%VFS.Stat{type: :regular} = stat, path, stats, max_files)
+       when not is_map_key(stats, path) do
+    with :ok <- within(map_size(stats) + 1, max_files, :max_files, path) do
+      {:ok, Map.put(stats, path, stat)}
+    end
+  end
+
+  defp list_entry(_stat, _path, stats, _max_files), do: {:ok, stats}
+
+  # `used` is the bytes already read against `max_bytes`. Three guards,
+  # cheapest first: stat.size refuses an over-limit file before any read;
+  # `:byte_range` stops a backend whose stat under-reports from producing
+  # more than one byte past the budget; and the bytes that arrive are
+  # counted, for a backend that ignores the range.
+  defp read_bounded(impl, path, %VFS.Stat{size: size}, used, max_bytes) do
+    with :ok <- within(used + known_size(size), max_bytes, :max_bytes, path),
+         {:ok, stream, impl2} <- Mountable.stream_read(impl, path, read_opts(used, max_bytes)),
+         {:ok, bin} <- drain(stream, path, used, max_bytes) do
+      {:ok, bin, impl2}
+    end
+  end
+
+  # A size that is not a non-negative integer (S3-style `nil`) is
+  # unknown, not zero: it only means the pre-check has nothing to say.
+  defp known_size(size) when is_integer(size) and size >= 0, do: size
+  defp known_size(_unknown), do: 0
+
+  # One byte more than the budget, so "exactly fits" and "over" differ.
+  defp read_opts(_used, :infinity), do: []
+  defp read_opts(used, max_bytes), do: [byte_range: {0, max_bytes - used + 1}]
+
+  defp drain(stream, path, used, max_bytes) do
+    stream
+    |> Enum.reduce_while({:ok, [], used}, fn chunk, {:ok, chunks, total} ->
+      # iodata_length, not byte_size: `read_file/2` accepts iodata chunks.
+      total = total + IO.iodata_length(chunk)
+
+      case within(total, max_bytes, :max_bytes, path) do
+        :ok -> {:cont, {:ok, [chunks, chunk], total}}
+        {:error, %Error{}} = error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, chunks, _total} -> {:ok, IO.iodata_to_binary(chunks)}
+      {:error, %Error{}} = error -> error
+    end
+  end
+
+  # Sorted so that which file crosses `:max_bytes` does not depend on
+  # map order.
+  defp compare(old, new, impls, max_bytes) do
+    init = {:ok, %{added: %{}, changed: %{}}, 0, impls}
+
+    result =
+      new
+      |> Enum.sort()
+      |> Enum.reduce_while(init, fn {path, stat}, {:ok, acc, bytes, {before, later}} ->
+        with {:ok, bin, later} <- read_bounded(later, path, stat, bytes, max_bytes),
+             bytes = bytes + byte_size(bin),
+             {:ok, verdict, bytes, before} <-
+               verdict(Map.get(old, path), stat, bin, {before, path}, bytes, max_bytes) do
+          {:cont, {:ok, record(acc, verdict, path, bin), bytes, {before, later}}}
+        else
+          {:error, %Error{}} = error -> {:halt, error}
+        end
+      end)
+
+    with {:ok, acc, bytes, impls} <- result do
+      removed = old |> Map.drop(Map.keys(new)) |> Map.keys() |> Enum.sort()
+      {:ok, Map.put(acc, :removed, removed), bytes, impls}
+    end
+  end
+
+  defp verdict(nil, _new_stat, _new_bin, {before, _path}, bytes, _max_bytes) do
+    {:ok, :added, bytes, before}
+  end
+
+  defp verdict(%VFS.Stat{size: old}, %VFS.Stat{size: new}, _new_bin, {before, _path}, bytes, _max)
+       when old != new do
+    {:ok, :changed, bytes, before}
+  end
+
+  # The bytes already read from `later` are carried in: the two sides
+  # share one `:max_bytes` budget.
+  defp verdict(old_stat, _new_stat, new_bin, {before, path}, bytes, max_bytes) do
+    with {:ok, old_bin, before} <- read_bounded(before, path, old_stat, bytes, max_bytes) do
+      verdict = if old_bin == new_bin, do: :unchanged, else: :changed
+      {:ok, verdict, bytes + byte_size(old_bin), before}
+    end
+  end
+
+  defp record(acc, :unchanged, _path, _bin), do: acc
+  defp record(acc, key, path, bin), do: Map.update!(acc, key, &Map.put(&1, path, bin))
 
   # ── telemetry helpers ─────────────────────────────────────────────────────
 
@@ -634,24 +1364,32 @@ defimpl VFS.Mountable, for: VFS do
     end
   end
 
+  # A synthetic directory is a directory whatever the backend above it
+  # holds at that path: a backend *directory* there is the same
+  # directory (its stat is the more informative one, so it wins), but a
+  # backend file — or a backend error — must not turn a path with
+  # mounts below it into a non-directory. See "Synthetic directories"
+  # in the VFS moduledoc.
+
   def stat(%VFS{} = vfs, path) do
     p = VFS.Path.normalize(path)
 
     case VFS.__resolve__(vfs, p) do
       {:ok, mp, sub, backend} ->
         case VFS.Mountable.stat(backend, sub) do
-          {:ok, stat, new_backend} ->
+          {:ok, %Stat{type: :directory} = stat, new_backend} ->
             {:ok, stat, VFS.__put_mount__(vfs, mp, new_backend)}
 
-          {:error, %Error{kind: :enoent}} ->
+          {:ok, stat, new_backend} ->
+            stat = if VFS.__synthetic_dir__(vfs, p), do: synthetic_dir_stat(), else: stat
+            {:ok, stat, VFS.__put_mount__(vfs, mp, new_backend)}
+
+          {:error, %Error{} = err} ->
             if VFS.__synthetic_dir__(vfs, p) do
               {:ok, synthetic_dir_stat(), vfs}
             else
-              {:error, Error.new(:enoent, path: p, mount: mp)}
+              {:error, err |> Error.put_path(p) |> Error.put_mount(mp)}
             end
-
-          {:error, %Error{} = err} ->
-            {:error, err |> Error.put_path(p) |> Error.put_mount(mp)}
         end
 
       :no_mount ->
@@ -673,7 +1411,9 @@ defimpl VFS.Mountable, for: VFS do
           {:ok, names, new_backend} ->
             {:ok, merge_entries(names, synthetic), VFS.__put_mount__(vfs, mp, new_backend)}
 
-          {:error, %Error{kind: :enoent}} when synthetic != [] ->
+          # :enotdir is the backend holding a file here. It is shadowed
+          # by the mounts below, like any other path a mount covers.
+          {:error, %Error{kind: kind}} when kind in [:enoent, :enotdir] and synthetic != [] ->
             {:ok, Enum.sort(synthetic), vfs}
 
           {:error, %Error{} = err} ->
@@ -688,7 +1428,24 @@ defimpl VFS.Mountable, for: VFS do
   end
 
   def stream_read(%VFS{} = vfs, path, opts) do
-    delegate_resolve(vfs, path, :stream_read, [opts])
+    p = VFS.Path.normalize(path)
+
+    case route(vfs, p) do
+      {:ok, mp, sub, backend} ->
+        case VFS.Mountable.stream_read(backend, sub, opts) do
+          {:ok, stream, new_backend} ->
+            {:ok, stream, VFS.__put_mount__(vfs, mp, new_backend)}
+
+          {:error, %Error{} = err} ->
+            {:error, err |> Error.put_path(p) |> Error.put_mount(mp)}
+        end
+
+      {:synthetic, mp} ->
+        {:error, Error.new(:eisdir, path: p, mount: mp)}
+
+      :no_mount ->
+        {:error, Error.new(:enoent, path: p)}
+    end
   end
 
   def walk(%VFS{} = vfs, root, opts) do
@@ -719,15 +1476,52 @@ defimpl VFS.Mountable, for: VFS do
   end
 
   def write_file(%VFS{} = vfs, path, content, opts) do
-    delegate_mutation(vfs, path, :write_file, [content, opts])
+    p = VFS.Path.normalize(path)
+
+    case route(vfs, p) do
+      {:ok, mp, sub, backend} ->
+        backend |> VFS.Mountable.write_file(sub, content, opts) |> mutated(vfs, p, mp)
+
+      {:synthetic, mp} ->
+        {:error, Error.new(:eisdir, path: p, mount: mp)}
+
+      :no_mount ->
+        {:error, Error.new(:enoent, path: p)}
+    end
   end
 
   def mkdir(%VFS{} = vfs, path, opts) do
-    delegate_mutation(vfs, path, :mkdir, [opts])
+    p = VFS.Path.normalize(path)
+
+    case route(vfs, p) do
+      {:ok, mp, sub, backend} ->
+        backend |> mkdir_in(sub, opts, vfs, p) |> mutated(vfs, p, mp)
+
+      # The directory already exists; there is nothing to create and no
+      # backend to create it in.
+      {:synthetic, mp} ->
+        if Keyword.get(opts, :parents, false),
+          do: {:ok, vfs},
+          else: {:error, Error.new(:eexist, path: p, mount: mp)}
+
+      :no_mount ->
+        {:error, Error.new(:enoent, path: p)}
+    end
   end
 
   def rm(%VFS{} = vfs, path, opts) do
-    delegate_mutation(vfs, path, :rm, [opts])
+    p = VFS.Path.normalize(path)
+
+    case route(vfs, p) do
+      {:ok, mp, sub, backend} ->
+        backend |> VFS.Mountable.rm(sub, opts) |> mutated(vfs, p, mp)
+
+      {:synthetic, mp} ->
+        {:error, rm_synthetic_error(p, mp, Keyword.get(opts, :recursive, false))}
+
+      :no_mount ->
+        {:error, Error.new(:enoent, path: p)}
+    end
   end
 
   def capabilities(%VFS{mounts: []}), do: MapSet.new()
@@ -773,47 +1567,84 @@ defimpl VFS.Mountable, for: VFS do
       full = VFS.Path.join(mp, VFS.__strip_leading__(sub_path))
 
       case VFS.__resolve__(vfs, full) do
-        {:ok, ^mp, _resolved_sub, _backend} -> [{full, stat}]
+        {:ok, ^mp, _resolved_sub, _backend} ->
+          if shadowed_by_synthetic_dir?(vfs, full, stat), do: [], else: [{full, stat}]
+
         # Resolves to a different mount → shadowed; drop.
         # Resolves to :no_mount can't happen here since `mp` covers it.
-        _ -> []
+        _ ->
+          []
       end
     end)
   end
 
-  defp delegate_resolve(%VFS{} = vfs, path, op, extra_args) do
-    p = VFS.Path.normalize(path)
+  # A non-directory entry at a path with mounts below it (a backend file
+  # at `/x` under a mount at `/x/y`) is the other shadowing case: stat
+  # and stream_read call `/x` a directory, so walk must not list a file.
+  defp shadowed_by_synthetic_dir?(_vfs, _full, %Stat{type: :directory}), do: false
+  defp shadowed_by_synthetic_dir?(vfs, full, _stat), do: VFS.__synthetic_dir__(vfs, full)
 
-    case VFS.__resolve__(vfs, p) do
-      {:ok, mp, sub, backend} ->
-        case apply(VFS.Mountable, op, [backend, sub | extra_args]) do
-          {:ok, payload, new_backend} ->
-            {:ok, payload, VFS.__put_mount__(vfs, mp, new_backend)}
+  # Routing for the ops that treat a path as a file or mutate it. A
+  # synthetic directory is answered by the mount table itself and never
+  # reaches a backend: the backend that longest-prefix routing picks
+  # knows nothing about the mounts below the path, and would read,
+  # overwrite or remove whatever it happens to hold there.
+  #
+  # `{:synthetic, mp}` carries the mount that would have handled the
+  # path (nil when none covers it), for the error's `:mount`.
+  defp route(%VFS{} = vfs, p) do
+    resolved = VFS.__resolve__(vfs, p)
 
-          {:error, %Error{} = err} ->
-            {:error, err |> Error.put_path(p) |> Error.put_mount(mp)}
-        end
+    if VFS.__synthetic_dir__(vfs, p),
+      do: {:synthetic, resolved_mount(resolved)},
+      else: resolved
+  end
 
-      :no_mount ->
-        {:error, Error.new(:enoent, path: p)}
+  defp resolved_mount({:ok, mp, _sub, _backend}), do: mp
+  defp resolved_mount(:no_mount), do: nil
+
+  defp mutated({:ok, new_backend}, vfs, _p, mp), do: {:ok, VFS.__put_mount__(vfs, mp, new_backend)}
+
+  defp mutated({:error, %Error{} = err}, _vfs, p, mp),
+    do: {:error, err |> Error.put_path(p) |> Error.put_mount(mp)}
+
+  # A backend answers :enoent when the parent directory is missing *in
+  # that backend*. If the parent is a synthetic directory it exists in
+  # the user's namespace, so the plain mkdir must succeed: realize the
+  # parent chain in the backend. Checked only on the failure path, so a
+  # successful mkdir pays nothing for it.
+  #
+  # `:parents` is prepended, not `Keyword.put`: the first entry wins for
+  # `Keyword.get/3`, and `opts` the backend has just accepted may be a
+  # list that is not a keyword list, which `Keyword.put/3` raises on.
+  defp mkdir_in(backend, sub, opts, vfs, p) do
+    case VFS.Mountable.mkdir(backend, sub, opts) do
+      {:error, %Error{kind: :enoent}} = missing_parent ->
+        if VFS.__synthetic_dir__(vfs, VFS.Path.dirname(p)),
+          do: VFS.Mountable.mkdir(backend, sub, [{:parents, true} | opts]),
+          else: missing_parent
+
+      result ->
+        result
     end
   end
 
-  defp delegate_mutation(%VFS{} = vfs, path, op, extra_args) do
-    p = VFS.Path.normalize(path)
+  # The mounts below `p` cannot be removed by rm, and emptying several
+  # backends is not atomic. Refuse outright rather than report success
+  # for a directory that would still exist. See `VFS.rm/3`.
+  #
+  # `recursive?` is whatever the caller put under `:recursive`, read by
+  # truthiness as `VFS.Memory` reads it — opts come from tool calls.
+  defp rm_synthetic_error(p, mp, recursive?) when recursive? in [false, nil],
+    do: Error.new(:eisdir, path: p, mount: mp)
 
-    case VFS.__resolve__(vfs, p) do
-      {:ok, mp, sub, backend} ->
-        case apply(VFS.Mountable, op, [backend, sub | extra_args]) do
-          {:ok, new_backend} ->
-            {:ok, VFS.__put_mount__(vfs, mp, new_backend)}
-
-          {:error, %Error{} = err} ->
-            {:error, err |> Error.put_path(p) |> Error.put_mount(mp)}
-        end
-
-      :no_mount ->
-        {:error, Error.new(:enoent, path: p)}
-    end
+  defp rm_synthetic_error(p, mp, _truthy) do
+    Error.new(:exdev,
+      path: p,
+      mount: mp,
+      message:
+        ":exdev at #{p}: a mount sits below this path; rm will not cross a mount boundary. " <>
+          "Remove each mount's contents separately."
+    )
   end
 end

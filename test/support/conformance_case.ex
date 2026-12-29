@@ -445,6 +445,50 @@ defmodule VFS.ConformanceCase do
         end
       end
 
+      describe "contents/2 and diff/3" do
+        test "an empty backend has no contents and no diff against itself" do
+          fs = fresh()
+          assert {:ok, contents, _fs} = VFS.contents(fs)
+          assert contents == %{}
+          assert {:ok, %{added: %{}, changed: %{}, removed: []}, {_, _}} = VFS.diff(fs, fs)
+        end
+
+        test "contents is every written file; diff reports the writes" do
+          if writable?() do
+            base = fresh()
+            {:ok, base} = VFS.write_file(base, "/keep", "k")
+            {:ok, base} = VFS.write_file(base, "/edit", "old")
+            {:ok, base} = VFS.write_file(base, "/dir/gone", "g")
+
+            {:ok, fs} = VFS.write_file(base, "/edit", "new")
+            {:ok, fs} = VFS.write_file(fs, "/dir/sub/added", "a")
+            {:ok, fs} = VFS.rm(fs, "/dir/gone")
+
+            assert {:ok, contents, fs} = VFS.contents(fs)
+            assert contents == %{"/keep" => "k", "/edit" => "new", "/dir/sub/added" => "a"}
+
+            assert {:ok, diff, {_base, _fs}} = VFS.diff(base, fs)
+
+            assert diff == %{
+                     added: %{"/dir/sub/added" => "a"},
+                     changed: %{"/edit" => "new"},
+                     removed: ["/dir/gone"]
+                   }
+          end
+        end
+
+        test "a bound that is passed is :einval; one that is met is not" do
+          if writable?() do
+            {:ok, fs} = VFS.write_file(fresh(), "/a", "12345")
+            assert {:error, %Error{kind: :einval, path: "/a"}} = VFS.contents(fs, max_bytes: 4)
+            assert {:error, %Error{kind: :einval, path: "/a"}} = VFS.contents(fs, max_files: 0)
+            # "/" and "/a" are two entries.
+            assert {:error, %Error{kind: :einval, path: "/a"}} = VFS.contents(fs, max_entries: 1)
+            assert {:ok, _, _} = VFS.contents(fs, max_bytes: 5, max_files: 1, max_entries: 2)
+          end
+        end
+      end
+
       describe "capabilities/1" do
         test "includes :read" do
           assert MapSet.member?(VFS.capabilities(fresh()), :read)

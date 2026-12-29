@@ -223,9 +223,12 @@ defimpl VFS.Mountable, for: VFS.Test.GitFake do
     end
   end
 
+  # The root is a directory even in an empty repo — stat/2 and readdir/2
+  # already said so; exists?/2 and stream_read/3 must agree.
+  defp has_descendants?(_repo, "/"), do: true
+
   defp has_descendants?(%GitFake{tree: tree}, dir) do
-    prefix = if dir == "/", do: "/", else: dir <> "/"
-    Enum.any?(Map.keys(tree), &String.starts_with?(&1, prefix))
+    Enum.any?(Map.keys(tree), &String.starts_with?(&1, dir <> "/"))
   end
 
   defp children_under(paths, prefix) do
