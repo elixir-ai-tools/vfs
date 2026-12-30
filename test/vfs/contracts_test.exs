@@ -364,8 +364,9 @@ defmodule VFS.ContractsTest do
   # CONTRACT: materialize is idempotent
   # ─────────────────────────────────────────────────────────────────────
   #
-  # `VFS.materialize/2` claims to "pre-warm any internal cache. No-op
-  # for non-lazy backends." Two calls must produce equivalent state —
+  # `VFS.Mountable.materialize/2` claims to "pre-warm any internal
+  # cache", and that a non-lazy backend does no I/O (`VFS.Memory` only
+  # builds a missing directory index). Two calls must produce equivalent state —
   # neither tighter nor looser than one. Any consumer that calls
   # materialize twice (e.g. in retry logic, or as a defensive measure)
   # gets the same result.
@@ -2519,8 +2520,31 @@ defmodule VFS.ContractsTest do
           # The mount table threads the returned impl back into its slot.
           assert {:ok, table} = VFS.materialize(VFS.mount(VFS.new(), "/m", unindexed))
           assert table == VFS.mount(VFS.new(), "/m", built)
+
+          # Also a table inside a table, and a root mount with a sibling.
+          nested = &VFS.mount(VFS.new(), "/outer", VFS.mount(VFS.new(), "/m", &1))
+          assert {:ok, table} = VFS.materialize(nested.(unindexed))
+          assert table == nested.(built)
+
+          rooted = &(VFS.new() |> VFS.mount("/", &1) |> VFS.mount("/sibling", &1))
+          assert {:ok, table} = VFS.materialize(rooted.(unindexed))
+          assert table == rooted.(built)
         end
       end
+    end
+
+    # Only the index is built: a struct given without `mtimes` keeps none.
+    test "materialize changes nothing but the index" do
+      built = VFS.Memory.new(%{"/a/b" => "x"})
+      assert {:ok, warmed} = VFS.materialize(%VFS.Memory{tree: built.tree})
+      assert warmed == %{built | mtimes: %{}}
+    end
+
+    # `VFS.Memory` documents that an index that is present is trusted.
+    test "materialize returns a struct with a present but wrong index as it is" do
+      built = VFS.Memory.new(%{"/a/b" => "x"})
+      wrong = %{built | children: %{}}
+      assert {:ok, ^wrong} = VFS.materialize(wrong)
     end
 
     # Reductions, not wall-clock (see `reductions/1`). Rebuilding the

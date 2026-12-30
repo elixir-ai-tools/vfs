@@ -79,9 +79,11 @@ defmodule VFS.Memory do
   once for the whole walk. An operation that fails returns no struct, so
   the index it built is lost. With a struct written by hand or loaded from
   storage, call `VFS.materialize/2` once and keep the result: it returns
-  the indexed struct, the same as `new/1` gives for those files, also for
-  a mount inside a mount table. On a struct that has its index it returns
-  the struct as it is.
+  the struct with the same directory index `new/1` builds for those
+  files, also for a mount inside a mount table. Nothing else in the
+  struct changes. On a struct that has an index it returns the struct as
+  it is: it does not repair an index that is present but wrong
+  (`children: %{}` over a non-empty `tree`, or a stale one).
 
   **Keep the returned struct.** A caller who discards it and keeps calling
   with the unindexed one pays the full rebuild on every call: 200 reads on
