@@ -309,8 +309,10 @@ defmodule VFS do
   A `content` that is not a binary raises `ArgumentError`; iodata and
   charlists are not accepted, so convert them first
   (`IO.iodata_to_binary/1`). The message describes the rejected value's
-  shape and prints nothing of it (`["h", "i"]` is reported as "a list
-  of length 2"). Nothing is written and no telemetry event is emitted.
+  shape, not its data: `["h", "i"]` is reported as "a list of length 2".
+  Three kinds of value do appear in it: `nil`, `true` and `false` are
+  shown as they are, and a struct is shown by its module name (none of
+  its fields). Nothing is written and no telemetry event is emitted.
 
   ## Examples
 
