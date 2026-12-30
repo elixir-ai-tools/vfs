@@ -481,6 +481,16 @@ defmodule VFS do
       file is at both `from` and `to`, and a file that was at `to` before
       has already been replaced, its old content gone.
 
+  An error never returns a filesystem value, so after one you hold only
+  the value you passed in: the one the write returned is discarded. If
+  the backend keeps its data outside its struct and a cache or a listing
+  inside it, that value no longer matches the store once the write has
+  succeeded and the remove has failed: the file is at `to` in the store,
+  and `exists?/2`, `stat/2`, `readdir/2`, `read_file/2` and `walk/3` on
+  the value you hold can all say it is not. After a failed rename on such
+  a backend, rebuild or refresh the backend value from its store before
+  you trust what it lists.
+
   Telemetry: `[:vfs, :rename, :start | :stop | :exception]` with
   `%{from, to, impl}`.
 
