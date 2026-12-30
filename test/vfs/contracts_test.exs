@@ -1742,6 +1742,84 @@ defmodule VFS.ContractsTest do
   end
 
   # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: at any nesting depth, the message names no path but :path
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # A mount table mounted inside another has its errors' `:path`
+  # rewritten once per level. A message that embeds the path must be
+  # rewritten with it: `:path` "/in/x" under a message that says "at /x"
+  # names a path that is not in the caller's namespace.
+  #
+  # The bug this pins: `rm(fs, "/in/x", recursive: true)` over a mount
+  # below `/x` of the inner table returned `:exdev` with `:path`
+  # "/in/x" and the message ":exdev at /x: a mount sits below this
+  # path; ...".
+  describe "nested mount tables: any path in an error's message is its :path" do
+    # Every failing op below is written against the innermost table,
+    # which has a file `/f`, a synthetic directory `/x` and a mount at
+    # `/x/y`.
+    defp nested_failures do
+      [
+        {:exdev, ["/x"], &VFS.rm(&1, &2 <> "/x", recursive: true)},
+        {:eisdir, ["/x"], &VFS.rm(&1, &2 <> "/x")},
+        {:eisdir, ["/x"], &VFS.write_file(&1, &2 <> "/x", "v")},
+        {:eexist, ["/x"], &VFS.mkdir(&1, &2 <> "/x")},
+        {:enoent, ["/nope"], &VFS.read_file(&1, &2 <> "/nope")},
+        {:enotdir, ["/f"], &VFS.readdir(&1, &2 <> "/f")},
+        {:exdev, ["/x/y/g"], &VFS.rename(&1, &2 <> "/f", &2 <> "/x/y/g")},
+        # The bound is met at the first file the walk reaches.
+        {:einval, ["/f", "/x/y/k"], fn fs, _prefix -> VFS.contents(fs, max_files: 0) end}
+      ]
+    end
+
+    defp nested_table(mountpoints) do
+      inner =
+        VFS.new()
+        |> VFS.mount("/", VFS.Memory.new(%{"/f" => "v"}))
+        |> VFS.mount("/x/y", VFS.Memory.new(%{"/k" => "v"}))
+
+      Enum.reduce(mountpoints, inner, &VFS.mount(VFS.new(), &1, &2))
+    end
+
+    # The mountpoints are over [a-z/] and the fixed text of every
+    # message has no "/", so a "/" in a message starts a path.
+    defp paths_in(message), do: ~r{/[a-z/]*} |> Regex.scan(message) |> List.flatten()
+
+    property "for any depth and any failing op, the message names :path and no other path" do
+      check all mountpoints <- list_of(member_of(["/in", "/a/b", "/x", "/x/y"]), max_length: 4),
+                {kind, subs, op} <- member_of(nested_failures()) do
+        fs = nested_table(mountpoints)
+        prefix = mountpoints |> Enum.reverse() |> Enum.join()
+
+        assert {:error, %VFS.Error{kind: ^kind, path: path} = err} = op.(fs, prefix)
+        assert path in Enum.map(subs, &(prefix <> &1))
+        assert paths_in(Exception.message(err)) == [path]
+      end
+    end
+
+    test "the reported shape: :exdev from rm through one level of nesting" do
+      fs = nested_table(["/in"])
+
+      assert {:error, %VFS.Error{kind: :exdev, path: "/in/x", mount: "/in"} = err} =
+               VFS.rm(fs, "/in/x", recursive: true)
+
+      assert Exception.message(err) ==
+               ":exdev at /in/x: a mount sits below this path; rm will not cross a mount " <>
+                 "boundary. Remove each mount's contents separately."
+    end
+
+    test "only the default followed by \": \" is regenerated; a message that merely starts alike is kept" do
+      detailed = VFS.Error.new(:eio, path: "/x", message: ":eio at /x: disk on fire")
+      assert VFS.Error.put_path(detailed, "/in/x").message == ":eio at /in/x: disk on fire"
+
+      for custom <- [":eio at /xy: disk on fire", ":eio at /x and beyond", "disk on fire at /x"] do
+        err = VFS.Error.new(:eio, path: "/x", message: custom)
+        assert VFS.Error.put_path(err, "/in/x").message == custom
+      end
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
   # CONTRACT: every op agrees about what a path is — including the
   # synthetic directories a mount table implies
   # ─────────────────────────────────────────────────────────────────────
