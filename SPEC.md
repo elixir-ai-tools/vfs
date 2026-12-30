@@ -511,7 +511,7 @@ A lazy partial-clone exgit repo will, during a full-tree `walk + stream_read`, f
 results = MyApp.MapReduce.run(fs, "/", map_fn, reduce_fn, acc)
 ```
 
-`VFS.Memory`'s `materialize/2` impl does no I/O: it returns the struct as it is, or with its directory index built if it had none (a struct written by hand or saved by 0.1.0). An overlay's `materialize/2` recurses into both layers. The mount-table `materialize/2` fans out. Uniform call; only lazy backends actually do network work.
+`VFS.Memory`'s `materialize/2` impl does no I/O: it returns the struct as it is, or with its directory index built if it had none (a struct written by hand or saved by 0.1.0). An overlay's `materialize/2` recurses into both layers. The mount-table `materialize/2` fans out, handing the same `opts` to every mount and stopping at the first failure; that error comes back with `:mount` set, and when the backend's `:path` is an absolute path it is rewritten into the caller's view (the backend's path normalized, then the mountpoint joined on, so it stays under the mountpoint); any other `:path` (`nil`, or not an absolute binary) comes back as the backend reported it, with `:mount` set. Uniform call; only lazy backends actually do network work.
 
 ### The cache-eviction caveat
 
