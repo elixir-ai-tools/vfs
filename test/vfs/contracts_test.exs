@@ -386,6 +386,69 @@ defmodule VFS.ContractsTest do
   end
 
   # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: a materialize error names the path in the caller's view
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # `%VFS.Error{}` documents `:path` as "the path that failed, in the
+  # user's view". A backend reports paths in its own namespace; the mount
+  # table joins the mountpoint on, at every nesting depth, exactly as it
+  # does for `stat/2` — so the path in a `materialize/2` error is one the
+  # caller can hand straight back to any other op.
+  describe "materialize errors: :path is in the caller's view" do
+    property "the path is the mountpoint chain joined with the backend's path, as stat reports it" do
+      check all chain <- list_of(materialize_mountpoint_gen(), min_length: 1, max_length: 4),
+                segments <- list_of(member_of(["blobs", "abc", "a", "x.txt"]), max_length: 3),
+                opts <- materialize_opts_gen(),
+                max_runs: 200 do
+        backend_path = "/" <> Enum.join(segments, "/")
+        fs = nest_in_tables(VFS.Test.MaterializeFails.new(path: backend_path), chain)
+
+        expected = Enum.reduce(chain, backend_path, &join_under/2)
+        outermost = List.last(chain)
+
+        assert {:error, %VFS.Error{kind: :eio} = err} = VFS.materialize(fs, opts)
+        assert err.path == expected
+        assert err.mount == outermost
+        assert err.message == ":eio at #{expected}"
+
+        # The same place, asked about through a point lookup.
+        assert {:error, %VFS.Error{} = stat_err} = VFS.stat(fs, expected)
+        assert err.path == stat_err.path
+        assert err.mount == stat_err.mount
+      end
+    end
+
+    property "an error that names no path keeps path nil and gets the outermost mount" do
+      check all chain <- list_of(materialize_mountpoint_gen(), min_length: 1, max_length: 4) do
+        fs = nest_in_tables(VFS.Test.MaterializeFails.new(), chain)
+
+        assert {:error, %VFS.Error{kind: :eio, path: nil} = err} = VFS.materialize(fs)
+        assert err.mount == List.last(chain)
+        assert err.message == ":eio"
+      end
+    end
+
+    test "a backend's custom message survives the path rewrite" do
+      backend = VFS.Test.MaterializeFails.new(path: "/blobs/abc", message: "disk on fire")
+      fs = nest_in_tables(backend, ["/repo", "/out"])
+
+      assert {:error, %VFS.Error{path: "/out/repo/blobs/abc", mount: "/out"} = err} =
+               VFS.materialize(fs)
+
+      assert err.message == "disk on fire"
+    end
+
+    test "mounts before the failing one do not change the path" do
+      fs =
+        VFS.new()
+        |> VFS.mount("/a", VFS.Memory.new(%{"/blobs/abc" => "x"}))
+        |> VFS.mount("/repo", VFS.Test.MaterializeFails.new(path: "/blobs/abc"))
+
+      assert {:error, %VFS.Error{path: "/repo/blobs/abc", mount: "/repo"}} = VFS.materialize(fs)
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
   # CONTRACT: byte_range validates malformed pairs
   # ─────────────────────────────────────────────────────────────────────
   #
@@ -4121,6 +4184,30 @@ defmodule VFS.ContractsTest do
 
     Enum.reject(pairs, fn {p, _} -> p in bad end)
   end
+
+  defp materialize_mountpoint_gen do
+    gen all segments <- list_of(member_of(["repo", "out", "m", "data"]), max_length: 2) do
+      "/" <> Enum.join(segments, "/")
+    end
+  end
+
+  # `materialize/2` documents no options of its own; the table hands the
+  # same keyword list to every mount, so the contract holds for any.
+  defp materialize_opts_gen do
+    list_of(tuple({member_of([:ref, :depth, :timeout]), integer()}), max_length: 2)
+  end
+
+  # `chain` is innermost-first: the backend is mounted at the head, that
+  # table at the next mountpoint, and so on outwards.
+  defp nest_in_tables(backend, chain) do
+    Enum.reduce(chain, backend, fn mp, inner -> VFS.mount(VFS.new(), mp, inner) end)
+  end
+
+  # Model of the join, written without VFS.Path: both sides are already
+  # normalized and absolute.
+  defp join_under("/", path), do: path
+  defp join_under(mp, "/"), do: mp
+  defp join_under(mp, path), do: mp <> path
 
   defp normalized_path_gen do
     list_of(member_of(["foo", "bar", "baz"]), max_length: 4)

@@ -722,6 +722,12 @@ defmodule VFS do
 
   Non-lazy backends usually return unchanged state.
 
+  A `%VFS{}` mount table materializes each mount in turn, passing `opts`
+  to every one unchanged, and stops at the first that fails. That error
+  comes back with `:mount` set and, when the backend named a `:path`,
+  the path in the caller's view (the mountpoint joined on) — the same
+  path every other op reports for that place.
+
   ## Examples
 
       iex> mem = VFS.Memory.new(%{"/note.txt" => "hi"})
@@ -1943,8 +1949,13 @@ defimpl VFS.Mountable, for: VFS do
         {:ok, new_backend} ->
           {:cont, {:ok, VFS.__put_mount__(acc, mp, new_backend)}}
 
-        {:error, %Error{} = err} ->
+        # A backend's own materialize may fail without naming a path.
+        {:error, %Error{path: nil} = err} ->
           {:halt, {:error, Error.put_mount(err, mp)}}
+
+        {:error, %Error{path: sub_path} = err} ->
+          full = VFS.Path.join(mp, VFS.__strip_leading__(sub_path))
+          {:halt, {:error, err |> Error.put_path(full) |> Error.put_mount(mp)}}
       end
     end)
   end
