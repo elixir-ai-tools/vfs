@@ -165,6 +165,10 @@ defprotocol VFS.Mountable do
   (what `use VFS.Skeleton` gives) does; `VFS.Default.strict?/1` reads
   the option. The conformance suite in this repository's tests checks it.
 
+  Options are checked by the `VFS.walk/3` helper, which raises
+  `ArgumentError` for an unknown key or a value of the wrong type. A
+  direct call to this callback is not checked.
+
   An impl yields error elements **only when `:strict` is truthy**.
   Without it every element is a `{path, %VFS.Stat{}}` tuple: callers of
   a lenient walk match that shape alone, and an error element they did
@@ -191,9 +195,11 @@ defprotocol VFS.Mountable do
   # ── eager prefetch lever for lazy backends ──
 
   @doc """
-  Pre-warm any internal cache. No-op for non-lazy backends. Lazy backends
-  (e.g. partial-clone exgit repos) use this to avoid per-blob round-trips
-  during a subsequent bulk traversal.
+  Pre-warm any internal cache. Lazy backends (e.g. partial-clone exgit
+  repos) use this to avoid per-blob round-trips during a subsequent bulk
+  traversal. A non-lazy backend does no I/O and usually returns the impl
+  unchanged; `VFS.Memory` builds its directory index if the struct has
+  none (see "Structs without an index" in `VFS.Memory`).
   """
   @spec materialize(t, keyword) :: {:ok, t} | {:error, VFS.Error.t()}
   def materialize(impl, opts)

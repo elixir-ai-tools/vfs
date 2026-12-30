@@ -76,13 +76,20 @@ defmodule VFS.Memory do
   the first operation builds the index from `tree` and `dirs`, which costs
   work proportional to everything the struct holds, and returns the indexed
   struct like any other threaded state (reads included). `walk/3` builds it
-  once for the whole walk. `materialize/2` is the exception: it is a no-op
-  for this backend and returns such a struct as it was, still unindexed.
+  once for the whole walk. An operation that fails returns no struct, so
+  the index it built is lost. With a struct written by hand or loaded from
+  storage, call `VFS.materialize/2` once and keep the result: it returns
+  the struct with the same directory index `new/1` builds for those
+  files, also for a mount inside a mount table. Nothing else in the
+  struct changes. On a struct that has an index it returns the struct as
+  it is: it does not repair an index that is present but wrong
+  (`children: %{}` over a non-empty `tree`, or a stale one).
 
   **Keep the returned struct.** A caller who discards it and keeps calling
   with the unindexed one pays the full rebuild on every call: 200 reads on
   a hand-built struct of 50,000 files take seconds, not microseconds. Use
-  `new/1`, or thread the state back as every `VFS.Mountable` op expects.
+  `new/1` or `VFS.materialize/2`, or thread the state back as every
+  `VFS.Mountable` op expects.
 
   Only `tree`, `dirs` and `mtimes` as `new/1` and the protocol would have
   produced them are supported. Behaviour is undefined for a hand-built
@@ -140,9 +147,24 @@ defmodule VFS.Memory do
     * No two paths can be in a strict path-segment-prefix relationship
       (e.g. `%{"/a" => "...", "/a/b" => "..."}` is rejected — `/a`
       cannot simultaneously be a regular file and a directory).
+    * No two keys can normalize to the same path (e.g.
+      `%{"/a" => "...", "/a/" => "..."}` is rejected, as are `"//a"`,
+      `"/./a"` and `"/x/../a"` next to `"/a"`). A map has no order, so
+      there is no first or last key to prefer; the seed is rejected
+      even when the two values are equal. The message shows two keys
+      and the path they share.
 
   When a seed has several bad entries or several conflicts, which one
-  is reported is unspecified.
+  is reported is unspecified, with two exceptions:
+
+    * A seed in which any key normalizes to `"/"` and every key and
+      value is otherwise well-formed gets the root message, even when
+      two of its keys collide (on the root or elsewhere).
+    * Among colliding keys the choice does not depend on map order: the
+      path reported is the smallest (in term order) that more than one
+      key normalizes to, and the two keys shown are the two smallest
+      for that path. Two keys too long to print in full are followed by
+      their byte sizes and the byte offset at which they first differ.
 
   The messages never include file contents: nothing of a seed value is
   printed, only its shape (`a list of length 3`, `a plain map of size
@@ -172,6 +194,9 @@ defmodule VFS.Memory do
       iex> VFS.Memory.new(%{"/a" => "f", "/a/b" => "c"})
       ** (ArgumentError) VFS.Memory.new/1 seed has conflicting paths: "/a" is a file but "/a/b" places a child under it. A path cannot be both a file and a directory.
 
+      iex> VFS.Memory.new(%{"/a" => "1", "/a/" => "2"})
+      ** (ArgumentError) VFS.Memory.new/1 seed has colliding paths: "/a" and "/a/" both normalize to "/a". Each file needs exactly one seed key.
+
       iex> VFS.Memory.new([{"/a.txt", "hi"}])
       ** (ArgumentError) VFS.Memory.new/1 expects a map of absolute paths to binary contents, e.g. %{"/notes.txt" => "hello"}, got: a list of length 1 whose elements look like {path, contents} pairs. Convert a list of {path, contents} pairs with Map.new/1.
 
@@ -190,6 +215,20 @@ defmodule VFS.Memory do
         validate_entry!(path, content)
         {VFS.Path.normalize(path), content}
       end
+
+    # Before the collision check: two keys for the root are told that
+    # the root cannot be a file, not to keep one of them.
+    if is_map_key(normalized, "/") do
+      raise ArgumentError,
+            "VFS.Memory.new/1 seed cannot contain \"/\" as a file — root is always a directory."
+    end
+
+    # `into: %{}` kept one of any two keys for the same path, whichever
+    # the map yielded last. A smaller map is the only trace that leaves,
+    # and comparing sizes costs an accepted seed nothing per file.
+    if map_size(normalized) != map_size(initial) do
+      raise ArgumentError, collision_message(initial)
+    end
 
     :ok = validate_seed!(normalized)
 
@@ -290,18 +329,43 @@ defmodule VFS.Memory do
           "VFS.Memory.new/1 seed paths must be absolute (start with `/`), got: #{VFS.__show__(path)}"
   end
 
-  # Reject seeds that would produce contradictory state.
-  #
-  # 1. Root key as a file: `/` is always a directory.
-  # 2. File / descendant collision: if path A is a file and path B is
-  #    under A (i.e. starts with `A/`), A is simultaneously a file and
-  #    a directory, which `stat` and `readdir` cannot agree on.
-  defp validate_seed!(normalized) do
-    if Map.has_key?(normalized, "/") do
-      raise ArgumentError,
-            "VFS.Memory.new/1 seed cannot contain \"/\" as a file — root is always a directory."
-    end
+  # Runs only for a rejected seed, whose keys have all been validated.
+  # A map of more than 32 keys iterates in hash order, so the group is
+  # chosen by its path and its keys are sorted: the message is a
+  # function of the seed's keys alone. Only that one group is sorted.
+  defp collision_message(seed) do
+    groups = seed |> Map.keys() |> Enum.group_by(&VFS.Path.normalize/1)
+    file = Enum.min(for {file, [_, _ | _]} <- groups, do: file)
+    [first, second | _] = groups |> Map.fetch!(file) |> Enum.sort()
 
+    "VFS.Memory.new/1 seed has colliding paths: #{collision(first, second)} both " <>
+      "normalize to #{VFS.__show__(file)}. Each file needs exactly one seed key."
+  end
+
+  # Two long keys truncate to the same text, and can be the same length
+  # too. When they would print identically, add their lengths and the
+  # offset where they part: bounded, and still no byte of either key
+  # beyond what `__show__/1` prints.
+  defp collision(first, second) do
+    shown_first = VFS.__show__(first)
+
+    case VFS.__show__(second) do
+      ^shown_first ->
+        "#{shown_first} (#{byte_size(first)} bytes) and " <>
+          "#{shown_first} (#{byte_size(second)} bytes), which differ from byte offset " <>
+          "#{:binary.longest_common_prefix([first, second])},"
+
+      shown_second ->
+        "#{shown_first} and #{shown_second}"
+    end
+  end
+
+  # Reject seeds that would produce contradictory state: if path A is a
+  # file and path B is under A (i.e. starts with `A/`), A is
+  # simultaneously a file and a directory, which `stat` and `readdir`
+  # cannot agree on. (Root as a file is refused in `new/1`, ahead of
+  # the collision check.)
+  defp validate_seed!(normalized) do
     # Climbing each path's ancestors is O(paths * depth); comparing every
     # pair of paths was quadratic in the seed size.
     Enum.each(normalized, fn {child, _} ->
@@ -493,6 +557,11 @@ defimpl VFS.Mountable, for: VFS.Memory do
   # cache-eviction caveat in `VFS.Mountable`), so an unindexed struct would
   # rebuild its index at every `stat` and `readdir`. Index once up front.
   def walk(%Memory{} = mem, root, opts), do: VFS.Default.walk(indexed(mem), root, opts)
+
+  # Nothing to warm but the index: an error tuple carries no struct, so a
+  # failing op cannot hand back the index it built, and this is the one
+  # call that upgrades an unindexed struct whatever comes after it.
+  def materialize(%Memory{} = mem, _opts), do: {:ok, indexed(mem)}
 
   def capabilities(_), do: MapSet.new([:read, :write, :mkdir])
 
