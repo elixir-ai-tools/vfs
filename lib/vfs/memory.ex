@@ -140,6 +140,12 @@ defmodule VFS.Memory do
     * No two paths can be in a strict path-segment-prefix relationship
       (e.g. `%{"/a" => "...", "/a/b" => "..."}` is rejected — `/a`
       cannot simultaneously be a regular file and a directory).
+    * No two keys can normalize to the same path (e.g.
+      `%{"/a" => "...", "/a/" => "..."}` is rejected, as are `"//a"`,
+      `"/./a"` and `"/x/../a"` next to `"/a"`). A map has no order, so
+      there is no first or last key to prefer; the seed is rejected
+      even when the two values are equal. The message shows both keys
+      and the path they share.
 
   When a seed has several bad entries or several conflicts, which one
   is reported is unspecified.
@@ -172,6 +178,9 @@ defmodule VFS.Memory do
       iex> VFS.Memory.new(%{"/a" => "f", "/a/b" => "c"})
       ** (ArgumentError) VFS.Memory.new/1 seed has conflicting paths: "/a" is a file but "/a/b" places a child under it. A path cannot be both a file and a directory.
 
+      iex> VFS.Memory.new(%{"/a" => "1", "/a/" => "2"})
+      ** (ArgumentError) VFS.Memory.new/1 seed has colliding paths: "/a" and "/a/" both normalize to "/a". Each file needs exactly one seed key.
+
       iex> VFS.Memory.new([{"/a.txt", "hi"}])
       ** (ArgumentError) VFS.Memory.new/1 expects a map of absolute paths to binary contents, e.g. %{"/notes.txt" => "hello"}, got: a list of length 1 whose elements look like {path, contents} pairs. Convert a list of {path, contents} pairs with Map.new/1.
 
@@ -190,6 +199,13 @@ defmodule VFS.Memory do
         validate_entry!(path, content)
         {VFS.Path.normalize(path), content}
       end
+
+    # `into: %{}` kept one of any two keys for the same path, whichever
+    # the map yielded last. A smaller map is the only trace that leaves,
+    # and comparing sizes costs an accepted seed nothing per file.
+    if map_size(normalized) != map_size(initial) do
+      raise ArgumentError, collision_message(initial)
+    end
 
     :ok = validate_seed!(normalized)
 
@@ -288,6 +304,35 @@ defmodule VFS.Memory do
   defp validate_entry!(path, _content) do
     raise ArgumentError,
           "VFS.Memory.new/1 seed paths must be absolute (start with `/`), got: #{VFS.__show__(path)}"
+  end
+
+  # Runs only for a rejected seed, whose keys have all been validated.
+  # The keys are sorted so the message does not depend on map order.
+  defp collision_message(seed) do
+    {file, [first, second | _]} =
+      seed
+      |> Map.keys()
+      |> Enum.sort()
+      |> Enum.group_by(&VFS.Path.normalize/1)
+      |> Enum.find(&match?({_file, [_, _ | _]}, &1))
+
+    "VFS.Memory.new/1 seed has colliding paths: #{collision(first, second)} both " <>
+      "normalize to #{VFS.__show__(file)}. Each file needs exactly one seed key."
+  end
+
+  # Two long keys truncate to the same text; when they would print
+  # identically, add their lengths.
+  defp collision(first, second) do
+    shown_first = VFS.__show__(first)
+
+    case VFS.__show__(second) do
+      ^shown_first ->
+        "#{shown_first} (#{byte_size(first)} bytes) and " <>
+          "#{shown_first} (#{byte_size(second)} bytes)"
+
+      shown_second ->
+        "#{shown_first} and #{shown_second}"
+    end
   end
 
   # Reject seeds that would produce contradictory state.

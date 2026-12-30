@@ -194,6 +194,90 @@ defmodule VFS.ContractsTest do
   end
 
   # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: VFS.Memory.new/1 gives every seed key its own file, or rejects
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # Seed keys are normalized, so `"/a"` and `"/a/"` name the same file. A
+  # map has no order, so keeping either one would make the contents of
+  # `/a` depend on how the map happens to iterate. The seed is rejected
+  # instead, whether or not the two values are equal.
+  #
+  # Catches issue #26 (two keys that normalize to the same path silently
+  # became one file).
+  describe "VFS.Memory.new/1: two seed keys for one path are rejected" do
+    test "a key and its trailing-slash alias" do
+      error =
+        assert_raise ArgumentError, fn -> VFS.Memory.new(%{"/a" => "1", "/a/" => "2"}) end
+
+      assert error.message ==
+               ~s(VFS.Memory.new/1 seed has colliding paths: "/a" and "/a/" both ) <>
+                 ~s(normalize to "/a". Each file needs exactly one seed key.)
+    end
+
+    test "two aliases, neither of them the normalized path" do
+      error =
+        assert_raise ArgumentError, fn -> VFS.Memory.new(%{"//a" => "1", "/a/." => "2"}) end
+
+      assert error.message =~ ~s("//a" and "/a/." both normalize to "/a")
+    end
+
+    test "paths too long to print in full are told apart by length, in a bounded message" do
+      long = "/" <> String.duplicate("a", 5_000)
+
+      error =
+        assert_raise ArgumentError, fn -> VFS.Memory.new(%{long => "1", (long <> "/") => "2"}) end
+
+      assert error.message =~ "(5001 bytes) and "
+      assert error.message =~ "(5002 bytes) both normalize to "
+      assert byte_size(error.message) < 2_000
+      assert String.valid?(error.message)
+    end
+
+    property "a seed plus an alias of one of its keys raises, naming both keys and no contents" do
+      check all paths <- well_formed_seed_paths(),
+                values <- list_of(secret(), length: length(paths)),
+                key <- member_of(paths),
+                alias_of <- path_alias(),
+                same_value? <- boolean(),
+                alias_secret <- secret(),
+                max_runs: 200 do
+        seed = paths |> Enum.zip(values) |> Map.new()
+        alias_key = alias_of.(key)
+        alias_value = if same_value?, do: Map.fetch!(seed, key), else: alias_secret
+
+        assert alias_key != key
+        assert VFS.Path.normalize(alias_key) == key
+
+        error =
+          assert_raise ArgumentError, fn ->
+            VFS.Memory.new(Map.put(seed, alias_key, alias_value))
+          end
+
+        assert String.starts_with?(error.message, "VFS.Memory.new/1 seed has colliding paths: ")
+        assert error.message =~ inspect(key)
+        assert error.message =~ inspect(alias_key)
+        refute error.message =~ "sk-live-"
+      end
+    end
+
+    property "a seed whose keys are distinct after normalization is accepted, however they are spelled" do
+      check all paths <- well_formed_seed_paths(),
+                spellings <- list_of(one_of([constant(& &1), path_alias()]), length: length(paths)),
+                values <- list_of(binary(max_length: 8), length: length(paths)),
+                max_runs: 200 do
+        files = Enum.zip(paths, values)
+
+        seed =
+          for {{path, value}, spell} <- Enum.zip(files, spellings), into: %{} do
+            {spell.(path), value}
+          end
+
+        assert VFS.Memory.new(seed).tree == Map.new(files)
+      end
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
   # CONTRACT: line_range with last < first or last < 1 is :einval
   # ─────────────────────────────────────────────────────────────────────
   #
@@ -4566,6 +4650,20 @@ defmodule VFS.ContractsTest do
     |> map(&Map.new/1)
     |> map(&drop_conflicts/1)
     |> filter(&(map_size(&1) > 0))
+  end
+
+  # Ways to spell a normalized, non-root path differently: each result
+  # is a different binary that `VFS.Path.normalize/1` maps back to it.
+  defp path_alias do
+    member_of([
+      &(&1 <> "/"),
+      &("/" <> &1),
+      &("/." <> &1),
+      &(&1 <> "/."),
+      &("/x/.." <> &1),
+      &(&1 <> "/x/.."),
+      &("/.." <> &1)
+    ])
   end
 
   defp well_formed_seed_paths do
