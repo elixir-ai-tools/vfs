@@ -228,16 +228,69 @@ defmodule VFS.ContractsTest do
         assert_raise ArgumentError, fn -> VFS.Memory.new(%{long => "1", (long <> "/") => "2"}) end
 
       assert error.message =~ "(5001 bytes) and "
-      assert error.message =~ "(5002 bytes) both normalize to "
+      assert error.message =~ "(5002 bytes), which differ from byte offset 5001, both normalize to "
       assert byte_size(error.message) < 2_000
       assert String.valid?(error.message)
     end
 
+    # Same printed prefix AND same length: only the place where they
+    # part tells the caller which two keys these are.
+    test "long paths of equal length are told apart by where they first differ" do
+      long = "/" <> String.duplicate("a", 5_000)
+      seed = %{(long <> "//./b") => "sk-live-1", (long <> "/.//b") => "sk-live-2"}
+
+      error = assert_raise ArgumentError, fn -> VFS.Memory.new(seed) end
+
+      assert error.message =~ "(5006 bytes) and "
+      assert error.message =~ "(5006 bytes), which differ from byte offset 5002, both normalize to "
+      assert byte_size(error.message) < 2_000
+      assert String.valid?(error.message)
+      refute error.message =~ "sk-live-"
+    end
+
+    # "Each file needs exactly one seed key" is wrong advice for the
+    # root: no key may name it, so removing one of the two still fails.
+    test "a seed that names the root twice gets the root error, not the collision error" do
+      for seed <- [%{"/" => "1", "//" => "2"}, %{"/.." => "1", "/." => "2"}] do
+        error = assert_raise ArgumentError, fn -> VFS.Memory.new(seed) end
+
+        assert error.message ==
+                 ~s(VFS.Memory.new/1 seed cannot contain "/" as a file — root is always a directory.)
+      end
+    end
+
+    test "three keys for one path: the two that sort first are shown" do
+      error =
+        assert_raise ArgumentError, fn ->
+          VFS.Memory.new(%{"/a/" => "1", "/a" => "2", "//a" => "3"})
+        end
+
+      assert error.message =~ ~s("//a" and "/a" both normalize to "/a")
+    end
+
+    # A map of more than 32 keys iterates in hash order, not key order,
+    # so only a seed that large can show a message that depends on it.
+    property "with several collisions, the one whose shared path sorts first is reported" do
+      check all numbers <- uniq_list_of(integer(0..999), min_length: 40, max_length: 80),
+                colliding <- integer(2..5),
+                spellings <- list_of(path_alias(), length: colliding),
+                max_runs: 100 do
+        files = Enum.map(numbers, &"/f#{&1}")
+        aliases = files |> Enum.take(colliding) |> Enum.zip_with(spellings, &{&2.(&1), "x"})
+        seed = Map.merge(Map.new(files, &{&1, "x"}), Map.new(aliases))
+        first = files |> Enum.take(colliding) |> Enum.min()
+
+        error = assert_raise ArgumentError, fn -> VFS.Memory.new(seed) end
+
+        assert error.message =~ "both normalize to #{inspect(first)}. "
+      end
+    end
+
     property "a seed plus an alias of one of its keys raises, naming both keys and no contents" do
-      check all paths <- well_formed_seed_paths(),
+      check all paths <- wide_seed_paths(),
                 values <- list_of(secret(), length: length(paths)),
                 key <- member_of(paths),
-                alias_of <- path_alias(),
+                alias_of <- one_or_two_path_aliases(),
                 same_value? <- boolean(),
                 alias_secret <- secret(),
                 max_runs: 200 do
@@ -261,8 +314,11 @@ defmodule VFS.ContractsTest do
     end
 
     property "a seed whose keys are distinct after normalization is accepted, however they are spelled" do
-      check all paths <- well_formed_seed_paths(),
-                spellings <- list_of(one_of([constant(& &1), path_alias()]), length: length(paths)),
+      check all paths <- wide_seed_paths(),
+                spellings <-
+                  list_of(one_of([constant(& &1), one_or_two_path_aliases()]),
+                    length: length(paths)
+                  ),
                 values <- list_of(binary(max_length: 8), length: length(paths)),
                 max_runs: 200 do
         files = Enum.zip(paths, values)
@@ -5423,6 +5479,25 @@ defmodule VFS.ContractsTest do
       &(&1 <> "/x/.."),
       &("/.." <> &1)
     ])
+  end
+
+  # One alias, or one applied on top of another (`"//a/."`).
+  defp one_or_two_path_aliases do
+    one_of([
+      path_alias(),
+      map({path_alias(), path_alias()}, fn {inner, outer} -> &outer.(inner.(&1)) end)
+    ])
+  end
+
+  # `well_formed_seed_paths/0`, sometimes with keys that are not valid
+  # UTF-8, and sometimes padded past 32 keys, where a map stops
+  # iterating in key order.
+  defp wide_seed_paths do
+    gen all paths <- well_formed_seed_paths(),
+            raw <- member_of([[], [<<"/", 255, 254>>], [<<"/raw/", 200>>, <<"/raw/", 0xC3>>]]),
+            filler <- one_of([constant(0), integer(33..60)]) do
+      paths ++ raw ++ for(i <- 1..filler//1, do: "/fill/#{i}")
+    end
   end
 
   defp well_formed_seed_paths do

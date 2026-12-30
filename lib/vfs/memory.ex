@@ -151,11 +151,20 @@ defmodule VFS.Memory do
       `%{"/a" => "...", "/a/" => "..."}` is rejected, as are `"//a"`,
       `"/./a"` and `"/x/../a"` next to `"/a"`). A map has no order, so
       there is no first or last key to prefer; the seed is rejected
-      even when the two values are equal. The message shows both keys
+      even when the two values are equal. The message shows two keys
       and the path they share.
 
   When a seed has several bad entries or several conflicts, which one
-  is reported is unspecified.
+  is reported is unspecified, with two exceptions:
+
+    * A seed in which any key normalizes to `"/"` and every key and
+      value is otherwise well-formed gets the root message, even when
+      two of its keys collide (on the root or elsewhere).
+    * Among colliding keys the choice does not depend on map order: the
+      path reported is the smallest (in term order) that more than one
+      key normalizes to, and the two keys shown are the two smallest
+      for that path. Two keys too long to print in full are followed by
+      their byte sizes and the byte offset at which they first differ.
 
   The messages never include file contents: nothing of a seed value is
   printed, only its shape (`a list of length 3`, `a plain map of size
@@ -206,6 +215,13 @@ defmodule VFS.Memory do
         validate_entry!(path, content)
         {VFS.Path.normalize(path), content}
       end
+
+    # Before the collision check: two keys for the root are told that
+    # the root cannot be a file, not to keep one of them.
+    if is_map_key(normalized, "/") do
+      raise ArgumentError,
+            "VFS.Memory.new/1 seed cannot contain \"/\" as a file — root is always a directory."
+    end
 
     # `into: %{}` kept one of any two keys for the same path, whichever
     # the map yielded last. A smaller map is the only trace that leaves,
@@ -314,46 +330,42 @@ defmodule VFS.Memory do
   end
 
   # Runs only for a rejected seed, whose keys have all been validated.
-  # The keys are sorted so the message does not depend on map order.
+  # A map of more than 32 keys iterates in hash order, so the group is
+  # chosen by its path and its keys are sorted: the message is a
+  # function of the seed's keys alone. Only that one group is sorted.
   defp collision_message(seed) do
-    {file, [first, second | _]} =
-      seed
-      |> Map.keys()
-      |> Enum.sort()
-      |> Enum.group_by(&VFS.Path.normalize/1)
-      |> Enum.find(&match?({_file, [_, _ | _]}, &1))
+    groups = seed |> Map.keys() |> Enum.group_by(&VFS.Path.normalize/1)
+    file = Enum.min(for {file, [_, _ | _]} <- groups, do: file)
+    [first, second | _] = groups |> Map.fetch!(file) |> Enum.sort()
 
     "VFS.Memory.new/1 seed has colliding paths: #{collision(first, second)} both " <>
       "normalize to #{VFS.__show__(file)}. Each file needs exactly one seed key."
   end
 
-  # Two long keys truncate to the same text; when they would print
-  # identically, add their lengths.
+  # Two long keys truncate to the same text, and can be the same length
+  # too. When they would print identically, add their lengths and the
+  # offset where they part: bounded, and still no byte of either key
+  # beyond what `__show__/1` prints.
   defp collision(first, second) do
     shown_first = VFS.__show__(first)
 
     case VFS.__show__(second) do
       ^shown_first ->
         "#{shown_first} (#{byte_size(first)} bytes) and " <>
-          "#{shown_first} (#{byte_size(second)} bytes)"
+          "#{shown_first} (#{byte_size(second)} bytes), which differ from byte offset " <>
+          "#{:binary.longest_common_prefix([first, second])},"
 
       shown_second ->
         "#{shown_first} and #{shown_second}"
     end
   end
 
-  # Reject seeds that would produce contradictory state.
-  #
-  # 1. Root key as a file: `/` is always a directory.
-  # 2. File / descendant collision: if path A is a file and path B is
-  #    under A (i.e. starts with `A/`), A is simultaneously a file and
-  #    a directory, which `stat` and `readdir` cannot agree on.
+  # Reject seeds that would produce contradictory state: if path A is a
+  # file and path B is under A (i.e. starts with `A/`), A is
+  # simultaneously a file and a directory, which `stat` and `readdir`
+  # cannot agree on. (Root as a file is refused in `new/1`, ahead of
+  # the collision check.)
   defp validate_seed!(normalized) do
-    if Map.has_key?(normalized, "/") do
-      raise ArgumentError,
-            "VFS.Memory.new/1 seed cannot contain \"/\" as a file — root is always a directory."
-    end
-
     # Climbing each path's ancestors is O(paths * depth); comparing every
     # pair of paths was quadratic in the seed size.
     Enum.each(normalized, fn {child, _} ->
