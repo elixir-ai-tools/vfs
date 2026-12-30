@@ -306,6 +306,14 @@ defmodule VFS do
   a mount below it is a directory too (see "Synthetic directories" in
   the moduledoc), whatever the backend above holds there.
 
+  A `content` that is not a binary raises `ArgumentError`; iodata and
+  charlists are not accepted, so convert them first
+  (`IO.iodata_to_binary/1`). The message describes the rejected value's
+  shape, not its data: `["h", "i"]` is reported as "a list of length 2".
+  Three kinds of value do appear in it: `nil`, `true` and `false` are
+  shown as they are, and a struct is shown by its module name (none of
+  its fields). Nothing is written and no telemetry event is emitted.
+
   ## Examples
 
       iex> mem = VFS.Memory.new()
@@ -316,7 +324,16 @@ defmodule VFS do
   """
   @spec write_file(Mountable.t(), String.t(), binary, keyword) ::
           {:ok, Mountable.t()} | {:error, Error.t()}
-  def write_file(impl, path, content, opts \\ []) when is_binary(content) do
+  def write_file(impl, path, content, opts \\ []) do
+    # Checked before the span: its metadata carries the content's size.
+    # Not a guard: a FunctionClauseError's stack trace holds the call's
+    # arguments, the content among them. The message gives the shape only.
+    if not is_binary(content) do
+      raise ArgumentError,
+            "VFS.write_file/4 expects a binary as its third argument (the content to write), " <>
+              "got: #{__describe__(content, :contents)}"
+    end
+
     span(
       :write_file,
       %{path: path, impl: impl_module(impl), bytes: byte_size(content)},

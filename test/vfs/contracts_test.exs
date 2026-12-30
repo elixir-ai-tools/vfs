@@ -343,6 +343,144 @@ defmodule VFS.ContractsTest do
   end
 
   # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: write_file/4 content — a binary, or ArgumentError
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # Issue #18: content that is not a binary used to fail the function
+  # head, and a FunctionClauseError's stack trace carries the arguments
+  # of the call: a host that logs exceptions logged the whole file body.
+  describe "adversarial inputs: write_file/4 content" do
+    @write_file_prefix "VFS.write_file/4 expects a binary as its third argument " <>
+                         "(the content to write), got: "
+
+    property "any content that is not a binary raises ArgumentError that describes it by shape" do
+      seed = %{"/a" => "x", "/d/e" => "y"}
+
+      backends = [
+        VFS.Memory.new(seed),
+        VFS.Test.AppService.new(seed),
+        VFS.Test.LazyFake.new(seed),
+        VFS.new() |> VFS.mount("/", VFS.Memory.new(seed)),
+        VFS.new()
+      ]
+
+      content =
+        one_of([
+          member_of([nil, :atom, 1, 1.5, ~c"chars", ["io", "data"], [<<1>> | "tail"]]),
+          non_binary_term(),
+          non_plain_map_term(),
+          term()
+        ])
+        |> filter(&(not is_binary(&1)))
+
+      # A bad path does not change the answer: the content is checked first.
+      path = one_of([member_of(["/a", "/d", "/new", "relative", ""]), term()])
+
+      check all content <- content,
+                path <- path,
+                fs <- member_of(backends),
+                opts <- member_of([:default, []]),
+                max_runs: 400 do
+        error =
+          assert_raise ArgumentError, fn ->
+            case opts do
+              :default -> VFS.write_file(fs, path, content)
+              opts -> VFS.write_file(fs, path, content, opts)
+            end
+          end
+
+        assert @write_file_prefix <> shape = error.message
+        assert byte_size(shape) < 200
+
+        # nil and booleans are printed as they are: they hold no data.
+        if not (is_nil(content) or is_boolean(content)) do
+          refute shape =~ inspect(content)
+        end
+      end
+    end
+
+    # The property above only notices the whole term echoed. Here the
+    # content carries a marker somewhere inside it (a string, an atom or
+    # a charlist; as a list element, a tuple element, a map key or a map
+    # value), and the message must not contain the marker.
+    #
+    # No generated map has a `:__struct__` key. `__describe__/2` takes a
+    # map with an atom under `:__struct__` for a struct and prints that
+    # atom as the module name, so `%{__struct__: marker_atom}` would
+    # show the marker. That is issue #38, shared with `append_file/3`
+    # and `VFS.Memory.new/1`, and is not changed here. The keys below
+    # are only ever the marker itself or a container, never `:__struct__`.
+    property "a marker anywhere inside the content never reaches the message" do
+      marker = "sk-live-MARKER"
+
+      leaf =
+        member_of([marker, String.to_atom(marker), String.to_charlist(marker), "pad", 7, nil])
+
+      nested =
+        tree(leaf, fn inner ->
+          one_of([
+            list_of(inner, max_length: 3),
+            map({inner, inner}, fn {a, b} -> {a, b} end),
+            map({inner, inner, inner}, fn {a, b, c} -> {a, b, c} end),
+            map_of(inner, inner, max_length: 3)
+          ])
+        end)
+
+      content =
+        one_of([
+          constant(String.to_atom(marker)),
+          constant(String.to_charlist(marker)),
+          map(nested, &[marker, &1]),
+          map(nested, &[&1 | marker]),
+          map(nested, &{&1, marker}),
+          map(nested, &%{marker => &1}),
+          map(nested, &%{&1 => marker}),
+          map(nested, &%{String.to_atom(marker) => &1}),
+          map(nested, &%{"key" => String.to_atom(marker), "more" => &1})
+        ])
+
+      check all content <- content, max_runs: 400 do
+        error =
+          assert_raise ArgumentError, fn -> VFS.write_file(VFS.Memory.new(), "/a", content) end
+
+        assert @write_file_prefix <> _shape = error.message
+        refute error.message =~ marker
+        refute String.downcase(error.message) =~ "sk-live"
+      end
+    end
+
+    test "the error never echoes the content" do
+      for secret <- [:"sk-live-atom", ["sk-live-list"], %{"sk-live-key" => "sk-live-value"}, 4242] do
+        error =
+          assert_raise ArgumentError, fn -> VFS.write_file(VFS.Memory.new(), "/a", secret) end
+
+        refute error.message =~ "sk-live"
+        refute error.message =~ "4242"
+      end
+    end
+
+    test "no telemetry span is opened" do
+      ref = make_ref()
+      test_pid = self()
+
+      :telemetry.attach_many(
+        {__MODULE__, ref},
+        [[:vfs, :write_file, :start], [:vfs, :write_file, :exception]],
+        fn event, _measurements, _meta, _config -> send(test_pid, {ref, event}) end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach({__MODULE__, ref}) end)
+
+      for content <- [["io", "data"], ~c"chars", nil] do
+        assert_raise ArgumentError, fn -> VFS.write_file(VFS.Memory.new(), "/a", content) end
+      end
+
+      refute_received {^ref, _event}
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
   # CONTRACT: rm / read agree
   # ─────────────────────────────────────────────────────────────────────
   describe "rm + read agreement" do
