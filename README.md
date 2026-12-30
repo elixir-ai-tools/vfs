@@ -116,7 +116,7 @@ M3 Max under Elixir 1.20-rc.3:
 
 ```elixir
 def deps do
-  [{:vfs, "~> 0.1.0"}]
+  [{:vfs, "~> 0.2.0"}]
 end
 ```
 

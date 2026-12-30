@@ -14,6 +14,8 @@ is prepared.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-29
+
 Four additions for agent tools: append to a file, rename a file, read or diff
 a whole filesystem in one call, and ask what the mount that owns a path can
 do. `VFS.Memory` keeps a directory index, which makes walks about five times
@@ -546,5 +548,6 @@ published contract." Each is now a property in `test/vfs/contracts_test.exs`.
 - Conformance suite extended to `VFS.Test.AppService` (read+write,
   no mkdir) and `VFS.Test.LazyFake` (read-only).
 
-[Unreleased]: https://github.com/ivarvong/vfs/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/ivarvong/vfs/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/ivarvong/vfs/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/ivarvong/vfs/releases/tag/v0.1.0

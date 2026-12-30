@@ -10,7 +10,7 @@ A new library that replaces `feat/mountable-virtual-filesystem-core` in `just_ba
 >
 > **Amended 2026-06-10** (pre-0.1.0 release): code sketches below were written before implementation and have been updated to match the shipped surface — the 10-callback protocol, `%VFS.Error{}` struct returns (the draft used bare atoms), the trimmed capability set, and no `grep`/`glob`/`cp`/`mv` helpers in the library (consumer-side compositions). The decision table and rationale are original. Where this document and the code disagree, that is a bug — see CLAUDE.md.
 >
-> **Amended 2026-12-29** (0.1.1, issue #4): one addition to the protocol and two to the `VFS` helper layer.
+> **Amended 2026-12-29** (0.2.0, issue #4): one addition to the protocol and two to the `VFS` helper layer.
 > (1) `append_file/3` is the protocol's **eleventh callback**: `append_file(impl, path, content) :: {:ok, impl} | {:error, %VFS.Error{}}` adds `content` to the end of a file, creating it if missing, with the parent-directory and error rules of `write_file/4`. `VFS.Skeleton` supplies a default (`VFS.Default.append_file/3`: read with the impl's own `stream_read/3`, write old plus new with its own `write_file/4`, the impl from the read threaded into the write; a backend without `:write` is refused with `:erofs` before anything is read), `VFS.Memory` implements it natively, the mount table routes it exactly like `write_file/4`, and `VFS.append_file/3` is the public helper, with telemetry event `[:vfs, :append_file, _]`. It meets the bar in "When to add a new primitive": composed from `stream_read` + `write_file` it costs the size of the file per append (quadratic for a script that logs line by line), and backends differ (a binary extended in place, an object store's append call, SQL `content || $1`). It takes no options: a backend ignores options it does not know, so none could be relied on.
 > This supersedes two things. The decision-table row "Cut from v0.1 protocol" no longer covers `append_file`. And the design first proposed for this issue, never released, is withdrawn: an `:append` capability plus an `append: true` option on `write_file/4`. A wrapper backend that forwarded its inner backend's `capabilities/1` but not the option inherited the capability without honouring it, and an append silently replaced the file. There is no `:append` capability and `write_file/4` has no `:append` option. The cost is on backend authors: a `defimpl` that does not `use VFS.Skeleton` must add the callback (one line delegating to `VFS.Default.append_file/3`).
 > (2) `VFS.rename/3`: a write then a remove within one mount, `:exdev` across mounts, files only (a directory at either end is `:eisdir`, a synthetic directory included, and `:eisdir` wins over `:exdev`); no capability, since a native rename has no protocol entry point without a new callback.
@@ -40,7 +40,7 @@ A new library that replaces `feat/mountable-virtual-filesystem-core` in `just_ba
 > | Cross-backend pushdown | Deferred to optional secondary protocols (e.g. `VFS.Searchable`, `VFS.ContentAddressed`) when a pattern recurs. v1 has none. |
 > | Read/write protocol | Single combined protocol; not split. Read-only-ness is a `capabilities/1` property. |
 > | Runtime deps | `:telemetry` only (effectively-stdlib in Elixir; required for the agent-loop observability story). |
-> | Cut from v0.1 protocol | `lstat`, `readlink`, `symlink`, `link`, `chmod`, `append_file` — no v1 backend uses them; YAGNI. Add when there's a real consumer. (`append_file` got one and is a callback since 0.1.1: see the 2026-12-29 amendment.) |
+> | Cut from v0.1 protocol | `lstat`, `readlink`, `symlink`, `link`, `chmod`, `append_file` — no v1 backend uses them; YAGNI. Add when there's a real consumer. (`append_file` got one and is a callback since 0.2.0: see the 2026-12-29 amendment.) |
 > | `VFS.Git` | **Not in this library.** Lives as `defimpl VFS.Mountable, for: Exgit.Repository` inside `:exgit`. |
 > | `VFS.Overlay` / `VFS.ReadOnly` | **Not stock impls.** Documented as worked examples; users compose when needed. |
 > | S3 backend | Deferred from v1 |
@@ -259,7 +259,7 @@ defprotocol VFS.Mountable do
   @spec write_file(t, path, binary, keyword) :: {:ok, t} | {:error, VFS.Error.t()}
   def write_file(impl, path, content, opts)
 
-  # Since 0.1.1. Adds to the end, creating the file if missing; errors as
+  # Since 0.2.0. Adds to the end, creating the file if missing; errors as
   # `write_file/4`. No opts: a backend ignores options it does not know,
   # which is why append is a callback and not a `write_file/4` option.
   @spec append_file(t, path, binary) :: {:ok, t} | {:error, VFS.Error.t()}
@@ -279,7 +279,7 @@ end
 ```
 
 Eleven callbacks — that is the entire shipped surface: ten in 0.1.0, and
-`append_file/3` since 0.1.1. The draft additionally sketched `lstat`,
+`append_file/3` since 0.2.0. The draft additionally sketched `lstat`,
 `readlink`, `read_file`-as-callback, `append_file`, `chmod`, `symlink`, and
 `link`; all were cut before 0.1 (no v1 backend used them — see the decision
 table), and only `append_file` has come back.
@@ -483,7 +483,7 @@ The bar for adding a new protocol op: **it can't be expressed efficiently in ter
 | `glob` (declarative path filter) | Consumer-side, not protocol op | Composes from `walk + path match`. Could become a `:glob` *option* on `walk` in v0.2 if backends with metadata indexes (sqlite-backed, S3) want pushdown. |
 | `hash(path)` (content-addressed) | Not in v1 | Git has it natively; nobody else does yet. Future `VFS.ContentAddressed` optional protocol when a second backend gains native hashes. |
 | `diff(fs1, fs2)` | Helper, not protocol op (amended 2026-12-29) | Cross-FS, expensive in general. `VFS.diff/3` composes it from two walks + size/content comparison, with `:max_entries` / `:max_files` / `:max_bytes` bounds. Future `VFS.Diffable` if a backend needs native pushdown (git tree diff, checksums). |
-| `append_file(path, content)` | Protocol op since 0.1.1 (amended 2026-12-29) | Composed from `stream_read + write_file` it costs the file's size per append; `VFS.Memory` extends a binary in place, an object store or a database appends its own way. Default in `VFS.Skeleton` for everyone else. |
+| `append_file(path, content)` | Protocol op since 0.2.0 (amended 2026-12-29) | Composed from `stream_read + write_file` it costs the file's size per append; `VFS.Memory` extends a binary in place, an object store or a database appends its own way. Default in `VFS.Skeleton` for everyone else. |
 | `find(predicate)` (stat-based) | Not in v1 | Caller `Stream.filter`s walk output. Pushdown only matters for backends with metadata indexes; deferred until that comes up. |
 
 The principle: **start with the smallest sufficient set of primitives. Add ops only when the composed version is provably wrong (incorrect, leaks, blows memory) for some real backend.**
@@ -756,7 +756,7 @@ These were considered and deliberately punted; flagging here so the reviewer doe
 **`ivarvong/vfs`:**
 - [ ] Repo created, `mix new` skeleton, zero non-stdlib deps
 - [ ] `VFS.Stat`, `VFS.Path` (pure path utilities)
-- [ ] `VFS.Mountable` protocol — 11 callbacks (10 in 0.1.0, `append_file` since 0.1.1); Skeleton supplies `walk`/`materialize`/`append_file` defaults
+- [ ] `VFS.Mountable` protocol — 11 callbacks (10 in 0.1.0, `append_file` since 0.2.0); Skeleton supplies `walk`/`materialize`/`append_file` defaults
 - [ ] `VFS.Default` — fallback impls for `walk` and `append_file`
 - [ ] `VFS.Skeleton` — `use`-able macro that wires the defaults
 - [ ] `VFS.Memory` — in-memory backend (port + simplification of `JustBash.FS.InMemoryFS`)
