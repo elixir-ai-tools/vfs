@@ -76,13 +76,18 @@ defmodule VFS.Memory do
   the first operation builds the index from `tree` and `dirs`, which costs
   work proportional to everything the struct holds, and returns the indexed
   struct like any other threaded state (reads included). `walk/3` builds it
-  once for the whole walk. `materialize/2` is the exception: it is a no-op
-  for this backend and returns such a struct as it was, still unindexed.
+  once for the whole walk. An operation that fails returns no struct, so
+  the index it built is lost. With a struct written by hand or loaded from
+  storage, call `VFS.materialize/2` once and keep the result: it returns
+  the indexed struct, the same as `new/1` gives for those files, also for
+  a mount inside a mount table. On a struct that has its index it returns
+  the struct as it is.
 
   **Keep the returned struct.** A caller who discards it and keeps calling
   with the unindexed one pays the full rebuild on every call: 200 reads on
   a hand-built struct of 50,000 files take seconds, not microseconds. Use
-  `new/1`, or thread the state back as every `VFS.Mountable` op expects.
+  `new/1` or `VFS.materialize/2`, or thread the state back as every
+  `VFS.Mountable` op expects.
 
   Only `tree`, `dirs` and `mtimes` as `new/1` and the protocol would have
   produced them are supported. Behaviour is undefined for a hand-built
@@ -493,6 +498,11 @@ defimpl VFS.Mountable, for: VFS.Memory do
   # cache-eviction caveat in `VFS.Mountable`), so an unindexed struct would
   # rebuild its index at every `stat` and `readdir`. Index once up front.
   def walk(%Memory{} = mem, root, opts), do: VFS.Default.walk(indexed(mem), root, opts)
+
+  # Nothing to warm but the index: an error tuple carries no struct, so a
+  # failing op cannot hand back the index it built, and this is the one
+  # call that upgrades an unindexed struct whatever comes after it.
+  def materialize(%Memory{} = mem, _opts), do: {:ok, indexed(mem)}
 
   def capabilities(_), do: MapSet.new([:read, :write, :mkdir])
 
