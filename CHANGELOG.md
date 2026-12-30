@@ -23,11 +23,16 @@ Read "Changed" before upgrading; this release has breaking changes.
 
 - **Backend authors:** a `defimpl VFS.Mountable` that has `use VFS.Skeleton`
   and no `walk/3` of its own keeps working unchanged. One without the skeleton
-  needs one new line, and one with its own `walk/3` has a new option to honour.
+  needs one new function, and one with its own `walk/3` has a new option to
+  honour.
 - **Mount tables:** a path with a mount beneath it is now a directory to every
   operation, which changes results and error kinds at such paths.
-- **`VFS.Memory`:** the struct must no longer be edited or compared by hand,
-  and `VFS.Memory.new/1` and `VFS.mount/3` reject bad arguments differently.
+- **`VFS.Memory`:** the struct must no longer be edited or compared by hand.
+- **Arguments:** `VFS.Memory.new/1`, `VFS.mount/3`, `VFS.walk/3` and
+  `VFS.write_file/4` raise `ArgumentError` for bad arguments, some of which
+  0.1.0 accepted.
+- **Error paths:** an error from `VFS.materialize/2` on a mount table has a
+  different `:path`.
 
 ### Highlights
 
@@ -49,9 +54,9 @@ Errors are those of `VFS.write_file/4` at the same path, and on an error
 nothing is written. `content` must be a binary; anything else raises
 `ArgumentError`. On `VFS.Memory` a run of appends costs work in proportion to
 the bytes appended, as long as nothing reads the whole file in between: a loop
-that appends a line and then reads the whole log is still quadratic. On a backend without an append of its own, each append
-reads and rewrites the whole file. Appending is a new `VFS.Mountable` callback:
-see "Changed".
+that appends a line and then reads the whole log is still quadratic. On a
+backend without an append of its own, each append reads and rewrites the whole
+file. Appending is a new `VFS.Mountable` callback: see "Changed".
 ([#9](https://github.com/ivarvong/vfs/pull/9))
 
 Read more: [`VFS.append_file/3`](`VFS.append_file/3`),
@@ -75,7 +80,8 @@ write and remove, and it is not atomic on a backend that keeps its data
 outside its struct. Across mounts it returns `:exdev` and changes nothing.
 Directories are not moved: a directory at either path is `:eisdir`, also
 across mounts. A missing source is `:enoent`.
-([#10](https://github.com/ivarvong/vfs/pull/10))
+([#10](https://github.com/ivarvong/vfs/pull/10),
+[#32](https://github.com/ivarvong/vfs/pull/32))
 
 Read more: [`VFS.rename/3`](`VFS.rename/3`).
 
@@ -94,7 +100,11 @@ before = VFS.Memory.new(%{"/a.txt" => "1", "/old.txt" => "x"})
 
 {:ok, changes, {_before, _later}} = VFS.diff(before, later)
 changes
-#=> %{added: %{"/report.txt" => "ok"}, changed: %{"/a.txt" => "2"}, removed: ["/old.txt"]}
+#=> %{
+#=>   added: %{"/report.txt" => "ok"},
+#=>   changed: %{"/a.txt" => "2"},
+#=>   removed: ["/old.txt"]
+#=> }
 
 {:ok, files, _later} = VFS.contents(later)
 files
@@ -157,8 +167,19 @@ Measured on `VFS.Memory`, 0.1.0 against this release, on one machine
   down from 458 ms; `new/1` with 8,000 files in 8 ms, down from 988 ms.
 - A lookup of a missing path no longer depends on the number of files: 0.3 µs
   at 8,000 files, down from 197 µs.
-- Slower: paths thousands of directories deep. `VFS.Memory.new/1` with one
-  path 4,000 directories deep takes 39 ms, up from 0.15 ms.
+- Slower: `VFS.Memory.new/1` with a seed path thousands of directories deep.
+  One path 4,000 directories deep takes 14 ms with one-character directory
+  names (an 8 KB path) and 38 ms with names such as `d1234` (a 23 KB path),
+  up from 0.15 ms. The time now grows with the square of the depth.
+
+### Security
+
+- `VFS.write_file/4` no longer puts the file body in an exception when the
+  content is not a binary. The `FunctionClauseError` it raised carried the
+  call's arguments in its stack trace, so a host that logs exceptions logged
+  the content. It now raises an `ArgumentError` that describes the value by
+  its shape: see "Changed".
+  ([#37](https://github.com/ivarvong/vfs/pull/37))
 
 ### Changed
 
@@ -168,11 +189,12 @@ Measured on `VFS.Memory`, 0.1.0 against this release, on one machine
   `defimpl` that has `use VFS.Skeleton` inherits a default and needs no
   change. One that does not used to compile cleanly; it now compiles with a
   warning (an error under `--warnings-as-errors`) and raises
-  `UndefinedFunctionError` when an append reaches it. Add this line, or an
-  implementation of your own:
+  `UndefinedFunctionError` when an append reaches it. Add this function, or
+  an implementation of your own:
 
   ```elixir
-  def append_file(impl, path, content), do: VFS.Default.append_file(impl, path, content)
+  def append_file(impl, path, content),
+    do: VFS.Default.append_file(impl, path, content)
   ```
 
   The default reads the whole file and writes it back (not atomic on a
@@ -183,25 +205,29 @@ Measured on `VFS.Memory`, 0.1.0 against this release, on one machine
   promises `append_file/3`.
   ([#9](https://github.com/ivarvong/vfs/pull/9))
 - **Breaking:** `walk/3` takes a `:strict` option, and with `strict: true` its
-  elements may be `{:error, %VFS.Error{}}` as well as `{path, %VFS.Stat{}}`. A backend that
-  uses the skeleton's `walk/3` or delegates to `VFS.Default.walk/3` needs no
-  change. A backend with its own `walk/3` must, when
-  `VFS.Default.strict?(opts)` is true, yield `{:error, %VFS.Error{}}` for a
-  root, directory or entry it cannot list instead of leaving it out; the least
-  it must do is yield `[{:error, err}]` when `stat/2` of the root fails. One
-  that ignores the option keeps working, but `VFS.contents/2` and `VFS.diff/3`
-  then silently leave out what it could not list. Without `:strict` a walk
-  yields what it did before, and must not yield error elements: a mount table
-  now passes such an element on where it used to raise `FunctionClauseError`.
-  ([#16](https://github.com/ivarvong/vfs/pull/16))
+  elements may be `{:error, %VFS.Error{}}` as well as `{path, %VFS.Stat{}}`. A
+  backend that uses the skeleton's `walk/3` or delegates to
+  `VFS.Default.walk/3` needs no change. A backend with its own `walk/3` must,
+  when `VFS.Default.strict?(opts)` is true, yield `{:error, %VFS.Error{}}`
+  for a root, directory or entry it cannot list instead of leaving it out;
+  the least it must do is yield `[{:error, err}]` when `stat/2` of the root
+  fails. One that ignores the option keeps working, but `VFS.contents/2` and
+  `VFS.diff/3` then silently leave out what it could not list. Without
+  `:strict` a walk yields what it did before, and must not yield error
+  elements: a mount table now passes such an element on where it used to
+  raise `FunctionClauseError`.
+  ([#16](https://github.com/ivarvong/vfs/pull/16),
+  [#30](https://github.com/ivarvong/vfs/pull/30))
 
 **Mount tables: a path with a mount beneath it is a directory**
 
 These concern a `%VFS{}` mount table and a path that has a mount beneath it,
 such as `/x` when something is mounted at `/x/y`. A single backend used on its
 own, and paths with no mount beneath them, behave as before. The rules and
-their limits are in the [`VFS` module documentation](`m:VFS#module-synthetic-directories`).
-([#13](https://github.com/ivarvong/vfs/pull/13))
+their limits are in the
+[`VFS` module documentation](`m:VFS#module-synthetic-directories`).
+([#13](https://github.com/ivarvong/vfs/pull/13),
+[#35](https://github.com/ivarvong/vfs/pull/35))
 
 - **Breaking:** a backend file at such a path is hidden. With a file `/x` in
   the backend mounted at `/` and a mount at `/x/y`, `stat` used to report a
@@ -251,6 +277,21 @@ their limits are in the [`VFS` module documentation](`m:VFS#module-synthetic-dir
   as `:eacces` or `:eio` is no longer returned by `stat`. `readdir` on the
   same path still returns those errors.
 
+**Mount tables: the path of an error from `VFS.materialize/2`**
+
+- **Breaking:** the `:path` of an error from `VFS.materialize/2` on a mount
+  table is in the caller's view, as it is for every other operation. It used
+  to be the failing backend's own path: a backend mounted at `/repo` that
+  failed on `/blobs/abc` gave `path: "/blobs/abc"`, also when the table was
+  itself mounted in another table. It is now `"/repo/blobs/abc"`, or
+  `"/out/repo/blobs/abc"` when the table is mounted at `/out`, and a default
+  `:message` names the same path. The backend's path is normalized before
+  the mountpoint is joined on, so the result is always under the mountpoint.
+  `:mount` is unchanged, and so is a path that is `nil` or not absolute. If
+  you joined `err.mount` onto `err.path` yourself, stop: use `err.path` as it
+  is.
+  ([#30](https://github.com/ivarvong/vfs/pull/30))
+
 **`VFS.Memory`**
 
 - **Breaking:** the struct has a new field, `children` (the directory index).
@@ -262,12 +303,15 @@ their limits are in the [`VFS` module documentation](`m:VFS#module-synthetic-dir
   directory it would create, while reading the file by its path still
   succeeds. Change contents with `write_file`, `mkdir` and `rm`, or rebuild
   with `VFS.Memory.new/1`. A struct written by hand (`%VFS.Memory{tree: ...}`)
-  or saved by 0.1.0 with `:erlang.term_to_binary/1` is still accepted: its
-  first operation builds the index, so keep the struct that operation
-  returns.
-  ([#7](https://github.com/ivarvong/vfs/pull/7))
+  or saved by 0.1.0 with `:erlang.term_to_binary/1` is still accepted, but it
+  has no index. Call `VFS.materialize/2` on it once and keep the result,
+  which has the index `VFS.Memory.new/1` would build for the same files.
+  Until then an operation that succeeds returns a struct with the index, and
+  one that fails builds the index and throws it away, on every call.
+  ([#7](https://github.com/ivarvong/vfs/pull/7),
+  [#33](https://github.com/ivarvong/vfs/pull/33))
 
-**Arguments to `VFS.Memory.new/1` and `VFS.mount/3`**
+**Arguments that are rejected, or rejected differently**
 
 - **Breaking:** `VFS.Memory.new/1` rejects every struct with `ArgumentError`.
   A `MapSet` or `Stream` of `{path, contents}` pairs used to build a backend
@@ -296,6 +340,49 @@ their limits are in the [`VFS` module documentation](`m:VFS#module-synthetic-dir
   `VFS.Path.normalize/1` and of `VFS.mount/3` for a struct without an
   implementation are unchanged.
   ([#11](https://github.com/ivarvong/vfs/pull/11))
+- **Breaking:** `VFS.Memory.new/1` raises `ArgumentError` when two seed keys
+  normalize to the same path, such as `"/a"` and `"/a/"`, `"//a"`, `"/./a"`
+  or `"/x/../a"`, even when the two values are equal. It used to keep one of
+  the two entries without saying so, and which one was not defined. Give
+  each file one key. If a seed is put together from several sources,
+  normalize the keys with `VFS.Path.normalize/1` and settle the duplicates
+  before calling `new/1`.
+  ([#36](https://github.com/ivarvong/vfs/pull/36))
+- **Breaking:** `VFS.walk/3` checks its options when it is called, before
+  anything is enumerated, and raises `ArgumentError` unless they are a
+  keyword list of `:max_depth` (`:infinity` or a non-negative integer),
+  `:include_dirs` (a boolean) and `:strict` (a boolean). These calls behaved
+  differently in 0.1.0:
+  - **An unknown key** (`VFS.walk(fs, "/", recursive: true)`) was ignored.
+    Remove it.
+  - **A list that is not a keyword list** (`[:include_dirs]`,
+    `[{"include_dirs", true}]`, a charlist) was ignored, and the walk ran
+    with the defaults. Pass a keyword list with atom keys:
+    `[include_dirs: true]`.
+  - **A negative `:max_depth`** was treated as `0`. Pass `0`.
+  - **An `:include_dirs` that is not a boolean** counted as `true`, unless it
+    was `nil`. Pass `true` or `false`.
+  - **A bad `:max_depth` that the walk never read** went unnoticed: when the
+    root was a file or did not exist, or when it came after another
+    `:max_depth` in the list. Every pair is now checked.
+  - **Anything at all as the third argument, when no mount is at, above or
+    below the root:** `VFS.walk(VFS.new(), "/", %{strict: true})` returned
+    an empty walk. Pass a keyword list, or leave the argument out.
+  - **Options that are not a list**, such as a map, and **a `:max_depth` that
+    is not an integer**, such as `1.0`, on a directory raised
+    `FunctionClauseError`. They raise `ArgumentError`.
+
+  Direct calls to `VFS.Mountable.walk/3` and `VFS.Default.walk/3` are not
+  checked.
+  ([#31](https://github.com/ivarvong/vfs/pull/31))
+- **Breaking:** `VFS.write_file/4` raises `ArgumentError` when its content is
+  not a binary (a charlist, iodata, `nil`, a map). It used to raise
+  `FunctionClauseError`. The message names the function and describes the
+  value by its shape (`got: a list of length 6`); it does not print it. Code
+  that rescues `FunctionClauseError` around `VFS.write_file/4` should rescue
+  `ArgumentError`. Content must still be a binary: convert iodata with
+  `IO.iodata_to_binary/1` first.
+  ([#37](https://github.com/ivarvong/vfs/pull/37))
 
 ### Added
 
@@ -303,8 +390,10 @@ their limits are in the [`VFS` module documentation](`m:VFS#module-synthetic-dir
   yields `{:error, %VFS.Error{}}` for each directory it cannot list and each
   entry it cannot `stat`, and continues. Match the error element first: a
   loose `{path, _}` pattern takes `:error` for a path. `[:vfs, :walk, :stop]`'s
-  `entries` does not count error elements.
-  ([#16](https://github.com/ivarvong/vfs/pull/16))
+  `entries` does not count error elements. Through `VFS.walk/3` the option
+  must be a boolean, and a misspelled one raises `ArgumentError`.
+  ([#16](https://github.com/ivarvong/vfs/pull/16),
+  [#31](https://github.com/ivarvong/vfs/pull/31))
 - `VFS.Default.append_file/3` and `VFS.Default.strict?/1`, for a `defimpl`
   that does not use `VFS.Skeleton`.
   ([#9](https://github.com/ivarvong/vfs/pull/9),
@@ -324,6 +413,15 @@ their limits are in the [`VFS` module documentation](`m:VFS#module-synthetic-dir
   ([#9](https://github.com/ivarvong/vfs/pull/9),
   [#10](https://github.com/ivarvong/vfs/pull/10),
   [#12](https://github.com/ivarvong/vfs/pull/12))
+
+### Fixed
+
+- `VFS.readdir/2` through a mount table no longer lists a name twice when a
+  backend returns its listing as a `Stream` and a mountpoint in that
+  directory has the same name as one of the backend's entries. The name is
+  listed once, as it already was for a backend that returns a list, and the
+  result is still a lazy `Stream`.
+  ([#34](https://github.com/ivarvong/vfs/pull/34))
 
 ## [0.1.0] - 2026-06-12
 
