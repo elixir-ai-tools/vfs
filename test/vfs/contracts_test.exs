@@ -1686,6 +1686,135 @@ defmodule VFS.ContractsTest do
   end
 
   # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: a streamed listing names a mountpoint child once
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # `readdir/2` through a mount table merges the covering backend's
+  # names with the mountpoint names below the directory. A backend that
+  # lists with a `Stream` (paginated, unbounded) gets the same answer as
+  # one that lists with a list: a name that is both a backend entry and
+  # a mountpoint is one entry. The merge stays lazy, so an endless
+  # listing still answers under `Stream.take/2`.
+  describe "readdir: a streamed listing names a mountpoint child once" do
+    property "a stream-listing backend lists the names a list-listing one does, each once" do
+      # Few names, so that a backend entry and a mountpoint often share one.
+      some = fn min, max ->
+        ~w(a b c d e f)
+        |> member_of()
+        |> list_of(min_length: min, max_length: max)
+        |> map(&Enum.uniq/1)
+      end
+
+      check all backend_names <- some.(0, 6),
+                inner_mounts <- some.(1, 4),
+                outer_mounts <- some.(0, 3),
+                deep <- boolean(),
+                max_runs: 200 do
+        mem = VFS.Memory.new(Map.new(backend_names, &{"/d/#{&1}", &1}))
+        listing = Stream.map(backend_names, & &1)
+        streamed = VFS.Test.Scripted.new(mem, readdir: %{"/d" => {:names, listing}})
+
+        # A mountpoint child is a mount at the name, or one further below it.
+        below = if deep, do: "/deep", else: ""
+
+        table = fn backend ->
+          inner =
+            Enum.reduce(inner_mounts, VFS.mount(VFS.new(), "/", backend), fn name, fs ->
+              VFS.mount(fs, "/d/#{name}#{below}", VFS.Memory.new())
+            end)
+
+          # The inner table's own streamed answer is merged again by
+          # the table it is mounted in.
+          Enum.reduce(outer_mounts, VFS.mount(VFS.new(), "/o", inner), fn name, fs ->
+            VFS.mount(fs, "/o/d/#{name}", VFS.Memory.new())
+          end)
+        end
+
+        for {fs, dir} <- [
+              {table.(streamed), "/o/d"},
+              {VFS.mount(table.(streamed), "/n", table.(streamed)), "/n/o/d"}
+            ] do
+          assert {:ok, got, _} = VFS.readdir(fs, dir)
+          refute is_list(got), "the listing of a stream backend was materialized"
+          got = Enum.take(got, 100)
+
+          assert got == Enum.uniq(got), """
+          readdir(#{inspect(dir)}) over a stream-listing backend returned duplicates: #{inspect(got)}
+          backend names: #{inspect(backend_names)}
+          mounts below the directory: #{inspect(inner_mounts)} (inner), #{inspect(outer_mounts)} (outer)
+          """
+
+          assert {:ok, expected, _} = VFS.readdir(table.(mem), "/o/d")
+          assert Enum.sort(got) == expected
+        end
+      end
+    end
+
+    property "an endless listing with mountpoints among its names answers under Stream.take/2" do
+      check all mounted <- uniq_list_of(integer(0..30), min_length: 1, max_length: 5),
+                n <- integer(1..40),
+                max_runs: 50 do
+        fs =
+          Enum.reduce(mounted, VFS.mount(VFS.new(), "/", VFS.Test.LazyDir.new()), fn i, fs ->
+            VFS.mount(fs, "/integers/#{i}", VFS.Memory.new())
+          end)
+
+        task =
+          Task.async(fn ->
+            {:ok, names, _} = VFS.readdir(fs, "/integers")
+            Enum.take(names, n)
+          end)
+
+        result = Task.yield(task, 2_000) || Task.shutdown(task, :brutal_kill)
+
+        assert {:ok, got} = result,
+               "readdir of an endless listing did not answer: #{inspect(result)}"
+
+        assert length(got) == n
+        assert got == Enum.uniq(got), "the first #{n} names repeat one: #{inspect(got)}"
+
+        # The mountpoint names lead; the backend's follow in its order.
+        lead = mounted |> Enum.map(&Integer.to_string/1) |> Enum.sort()
+        rest = Stream.iterate(0, &(&1 + 1)) |> Stream.reject(&(&1 in mounted))
+        assert got == Enum.take(Stream.concat(lead, Stream.map(rest, &Integer.to_string/1)), n)
+      end
+    end
+
+    # Only mountpoint names are filtered. Deduping the whole listing
+    # would have to remember every name of a stream that may not end.
+    test "names the backend's own stream repeats pass through" do
+      listing = Stream.map(["x", "y", "y"], & &1)
+      streamed = VFS.Test.Scripted.new(VFS.Memory.new(), readdir: %{"/d" => {:names, listing}})
+
+      fs = VFS.new() |> VFS.mount("/", streamed) |> VFS.mount("/d/x", VFS.Memory.new())
+
+      assert {:ok, names, _} = VFS.readdir(fs, "/d")
+      assert Enum.to_list(names) == ["x", "y", "y"]
+    end
+
+    test "a default walk over a wrapper of such a table yields the mounted file once" do
+      mem = VFS.Memory.new(%{"/d/x" => "covered", "/d/y" => "y"})
+      listing = Stream.map(["x", "y"], & &1)
+      streamed = VFS.Test.Scripted.new(mem, readdir: %{"/d" => {:names, listing}})
+
+      table =
+        VFS.new()
+        |> VFS.mount("/", streamed)
+        |> VFS.mount("/d/x", VFS.Memory.new(%{"/f" => "mounted"}))
+
+      assert {:ok, names, _} = VFS.readdir(table, "/d")
+      assert Enum.to_list(names) == ["x", "y"]
+
+      paths =
+        VFS.Test.PassThrough.new(table)
+        |> VFS.Default.walk("/", [])
+        |> Enum.map(&elem(&1, 0))
+
+      assert Enum.sort(paths) == ["/d/x/f", "/d/y"]
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
   # CONTRACT: mkdir is :eexist on any existing path; parents: true is
   # a success no-op over existing directories (mkdir -p semantics)
   # ─────────────────────────────────────────────────────────────────────

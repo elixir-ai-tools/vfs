@@ -718,6 +718,10 @@ defmodule VFS do
   In a mount table, a path with a mount below it (a synthetic directory
   — see the moduledoc) lists the mount names beneath it, merged with the
   backend's own entries when the backend above holds a directory there.
+  A mount name is listed once, also when the backend lists it too. A
+  list from the backend comes back as a sorted list; a `Stream` stays a
+  lazy `Stream`, with the mount names first (sorted) and then the
+  backend's other names in its order.
   A backend that holds nothing there, or a file (`:enoent` / `:enotdir`),
   contributes nothing; any other backend error (`:eacces`, `:eio`) is
   returned, since answering with the mount names alone would silently
@@ -2042,7 +2046,11 @@ defimpl VFS.Mountable, for: VFS do
   # When the backend's listing is a bounded list, merge with synthetic
   # children, dedup, and sort — matches the bounded-readdir convention.
   # When it's a Stream (paginated, unbounded), prepend synthetic children
-  # then concat the stream — preserves laziness so consumers can `Stream.take`.
+  # then concat the stream without the names already given — preserves
+  # laziness so consumers can `Stream.take`, and a name that is both a
+  # backend entry and a mountpoint is still one entry. Names the backend
+  # itself repeats pass through: deduping them would mean remembering
+  # every name of a listing that may never end.
   defp merge_entries(real, synthetic) when is_list(real) do
     # synthetic is the small list (mountpoint names); ++ stays cheap.
     # vfs:audit-ok
@@ -2050,7 +2058,12 @@ defimpl VFS.Mountable, for: VFS do
   end
 
   defp merge_entries(real, synthetic) do
-    Stream.concat(Enum.sort(synthetic), real)
+    # Built once, outside the stream: a directory can have many
+    # mountpoint children and the listing many names. A plain map and
+    # not a `MapSet`: Dialyzer reports `MapSet.member?/2` on a set built
+    # here as `call_without_opaque` (as for `capabilities_at/2`).
+    mounted = Map.new(synthetic, &{&1, []})
+    Stream.concat(Enum.sort(synthetic), Stream.reject(real, &is_map_key(mounted, &1)))
   end
 
   # No mount is at, above or below the root, so `stat/2` of it is
