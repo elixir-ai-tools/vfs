@@ -165,6 +165,10 @@ defprotocol VFS.Mountable do
   (what `use VFS.Skeleton` gives) does; `VFS.Default.strict?/1` reads
   the option. The conformance suite in this repository's tests checks it.
 
+  Options are checked by the `VFS.walk/3` helper, which raises
+  `ArgumentError` for an unknown key or a value of the wrong type. A
+  direct call to this callback is not checked.
+
   An impl yields error elements **only when `:strict` is truthy**.
   Without it every element is a `{path, %VFS.Stat{}}` tuple: callers of
   a lenient walk match that shape alone, and an error element they did

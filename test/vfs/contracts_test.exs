@@ -3419,10 +3419,12 @@ defmodule VFS.ContractsTest do
         # every mount's root before it enumerates the first.)
         assert Enum.sort(expected_calls) == Enum.sort(calls)
 
-        for lenient <- [[{:strict, false} | opts], opts ++ [strict: nil]] do
-          assert expected == fs |> VFS.walk(root, lenient) |> Enum.to_list()
-          assert calls == drain_calls()
-        end
+        assert expected == fs |> VFS.walk(root, [{:strict, false} | opts]) |> Enum.to_list()
+        assert calls == drain_calls()
+
+        # `strict: nil` is lenient for the protocol; the helper rejects it.
+        assert expected == fs |> VFS.Mountable.walk(root, opts ++ [strict: nil]) |> Enum.to_list()
+        assert calls == drain_calls()
 
         # Strict adds error elements and nothing else: the entries, their
         # order and the calls, in order, are still the same.
@@ -3536,6 +3538,219 @@ defmodule VFS.ContractsTest do
 
       assert_received {^ref, [:vfs, :walk, :stop], %{entries: 2, duration: _}, stop}
       refute is_map_key(start, :error) or is_map_key(stop, :error)
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: walk/3 checks its options when it is called (issue #24)
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # `VFS.walk/3` documents three options. Options come from tool calls
+  # and config, and a walk that ignores what it does not recognise turns
+  # `stric: true` into a lenient walk: the caller asked for errors and
+  # silently gets none. A walk has no error tuple to return, so a bad
+  # option is an `ArgumentError`, raised by the call, not by the
+  # enumeration some time later.
+  describe "walk/3 checks its options when it is called" do
+    property "any term as options: ArgumentError from the call, or a walk that enumerates" do
+      plain = VFS.Memory.new(%{"/a" => "1", "/d/b" => "2", "/d/e/c" => "3"})
+      table = VFS.mount(VFS.new(), "/m", plain)
+
+      check all opts <- one_of([term(), malformed_walk_opts(), well_formed_walk_opts()]),
+                fs <- member_of([plain, table, VFS.new()]),
+                root <- member_of(["/", "/d", "/m", "/nope"]),
+                max_runs: 500 do
+        if valid_walk_opts?(opts) do
+          assert is_list(fs |> VFS.walk(root, opts) |> Enum.to_list())
+        else
+          error = assert_raise ArgumentError, fn -> VFS.walk(fs, root, opts) end
+          assert error.message =~ "VFS.walk/3"
+        end
+      end
+    end
+
+    property "a well-formed option list never raises, and is the walk the options ask for" do
+      fs = VFS.Test.DeniedDir.new(VFS.Memory.new(%{"/a" => "1", "/d/b" => "2"}), ["/d"])
+
+      check all opts <- well_formed_walk_opts() do
+        walked = fs |> VFS.walk("/", opts) |> Enum.to_list()
+        assert walked == fs |> VFS.Mountable.walk("/", opts) |> Enum.to_list()
+
+        assert Enum.any?(walked, &match?({:error, %VFS.Error{}}, &1)) ==
+                 (Keyword.get(opts, :strict, false) and
+                    Keyword.get(opts, :max_depth, :infinity) not in [0, 1])
+      end
+    end
+
+    property "an option it does not take is named, never ignored: a typo'd :strict is not a lenient walk" do
+      fs = VFS.Test.DeniedDir.new(VFS.Memory.new(%{"/a" => "1", "/d/b" => "2"}), ["/d"])
+
+      check all key <-
+                  one_of([
+                    member_of([:stric, :strict?, :Strict, :max_dept, :include_dir, :recursive]),
+                    atom(:alphanumeric)
+                  ]),
+                key not in [:max_depth, :include_dirs, :strict],
+                good <- well_formed_walk_opts(),
+                opts <- member_of([[{key, true} | good], good ++ [{key, true}]]) do
+        error = assert_raise ArgumentError, fn -> VFS.walk(fs, "/", opts) end
+        assert error.message =~ "VFS.walk/3"
+        assert error.message =~ inspect(key)
+      end
+    end
+
+    property "a known option with a value of the wrong type names the option and does not print the value" do
+      fs = VFS.Memory.new(%{"/a" => "1"})
+
+      bad_value = fn
+        :max_depth ->
+          one_of([
+            integer(-100..-1),
+            float(),
+            binary(min_length: 1),
+            boolean(),
+            constant(nil),
+            constant(:inifinity),
+            constant([1])
+          ])
+
+        _boolean_option ->
+          one_of([
+            integer(),
+            binary(min_length: 1),
+            constant(nil),
+            member_of([:yes, :no, :infinity]),
+            constant([]),
+            constant(%{})
+          ])
+      end
+
+      check all key <- member_of([:max_depth, :include_dirs, :strict]),
+                value <- bad_value.(key),
+                good <- well_formed_walk_opts(),
+                # After a valid pair for the same key too: the first one
+                # counts, and the bad one must not hide behind it.
+                opts <- member_of([[{key, value} | good], good ++ [{key, value}]]) do
+        error = assert_raise ArgumentError, fn -> VFS.walk(fs, "/", opts) end
+        assert error.message =~ "VFS.walk/3"
+        assert error.message =~ inspect(key)
+
+        if is_binary(value) and byte_size(value) > 3 do
+          refute error.message =~ value
+        end
+      end
+    end
+
+    # The message gives the shape of what was passed. Options come from
+    # tool calls and config, and a value may be a credential in any
+    # shape: nothing of it is printed, whatever its type. (An unknown
+    # *key* is printed, capped, so that a typo is named.)
+    property "no part of a bad value or of options that are not a keyword list is printed" do
+      fs = VFS.Memory.new(%{"/a" => "1"})
+
+      secrets = [
+        :tok_SECRET_8841,
+        "tok_SECRET_8841",
+        ~c"tok_SECRET_8841",
+        %{tok_SECRET_8841: 1},
+        %{"tok_SECRET_8841" => "tok_SECRET_8841"},
+        %{1 => :tok_SECRET_8841},
+        [tok_SECRET_8841: 1],
+        [:tok_SECRET_8841],
+        {:tok_SECRET_8841, "tok_SECRET_8841"},
+        8_841_884_188_418_841,
+        -8_841_884_188_418_841,
+        8841.8841
+      ]
+
+      not_keyword = [
+        [{"strict", :tok_SECRET_8841}],
+        [{:strict, true} | :tok_SECRET_8841],
+        [{:strict, true}, "tok_SECRET_8841"],
+        [{:strict, true, :tok_SECRET_8841}]
+      ]
+
+      check all key <- member_of([:max_depth, :include_dirs, :strict]),
+                secret <- member_of(secrets),
+                # A large non-negative integer is a valid depth.
+                not (key == :max_depth and is_integer(secret) and secret >= 0),
+                good <- well_formed_walk_opts(),
+                opts <-
+                  member_of(
+                    [[{key, secret} | good], good ++ [{key, secret}]] ++
+                      not_keyword ++ (secrets -- [[tok_SECRET_8841: 1]])
+                  ) do
+        error = assert_raise ArgumentError, fn -> VFS.walk(fs, "/", opts) end
+        assert error.message =~ "VFS.walk/3"
+        refute error.message =~ "SECRET"
+        refute error.message =~ "8841"
+      end
+    end
+
+    test "the three reports of issue #24" do
+      fs = VFS.Test.DeniedDir.new(VFS.Memory.new(%{"/a" => "1", "/d/b" => "2"}), ["/d"])
+
+      for {opts, said} <- [
+            {[stric: true], ":stric"},
+            {[{"strict", true}], "keyword list"},
+            {%{strict: true}, "keyword list"},
+            {[max_depth: 1.0], ":max_depth"},
+            {[strict: 1], ":strict"},
+            {[strict: nil], ":strict"},
+            {[include_dirs: "true"], ":include_dirs"},
+            {[{:strict, true} | :tail], "keyword list"},
+            {nil, "keyword list"}
+          ] do
+        error = assert_raise ArgumentError, fn -> VFS.walk(fs, "/", opts) end
+        assert error.message =~ "VFS.walk/3"
+        assert error.message =~ said
+      end
+
+      assert %ArgumentError{message: message} =
+               catch_error(VFS.walk(fs, "/", strict: "a secret token"))
+
+      assert message ==
+               "VFS.walk/3 option :strict expects a boolean, got: a binary of byte_size 14"
+    end
+
+    test "a key given twice: every pair is checked, and the first one counts" do
+      fs = VFS.Test.DeniedDir.new(VFS.Memory.new(%{"/a" => "1", "/d/b" => "2"}), ["/d"])
+
+      assert [{"/a", _}, {:error, %VFS.Error{kind: :eacces}}] =
+               fs |> VFS.walk("/", strict: true, strict: false) |> Enum.to_list()
+
+      assert [{"/a", _}] = fs |> VFS.walk("/", strict: false, strict: true) |> Enum.to_list()
+    end
+
+    test "nothing is walked and no telemetry is emitted for a call that raises" do
+      fs = VFS.Test.Scripted.new(VFS.Memory.new(%{"/a" => "1"}), spy: self())
+      ref = make_ref()
+      me = self()
+
+      :telemetry.attach_many(
+        {__MODULE__, ref},
+        [[:vfs, :walk, :start], [:vfs, :walk, :stop], [:vfs, :walk, :exception]],
+        fn event, _measurements, _metadata, _ -> send(me, {ref, event}) end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach({__MODULE__, ref}) end)
+
+      for opts <- [[stric: true], %{strict: true}, [max_depth: 1.0]] do
+        assert_raise ArgumentError, fn -> VFS.walk(fs, "/", opts) end
+      end
+
+      refute_received {^ref, _event}
+      refute_received {:called, _op, _path}
+    end
+
+    test "contents/2 and diff/3 still answer :einval for their own bad options" do
+      fs = VFS.Memory.new(%{"/a" => "1"})
+
+      for opts <- [[stric: true], %{strict: true}, [strict: 1], [max_depth: 1]] do
+        assert {:error, %VFS.Error{kind: :einval, path: nil}} = VFS.contents(fs, opts)
+        assert {:error, %VFS.Error{kind: :einval, path: nil}} = VFS.diff(fs, fs, opts)
+      end
     end
   end
 
@@ -3763,7 +3978,7 @@ defmodule VFS.ContractsTest do
     test "walk/3 is lenient unless asked: no error elements by default", %{later: later} do
       denied = VFS.Test.DeniedDir.new(later, ["/secret"])
 
-      for opts <- [[], [strict: false], [strict: nil]] do
+      for opts <- [[], [strict: false]] do
         assert [{"/pub", %VFS.Stat{}}] = denied |> VFS.walk("/", opts) |> Enum.to_list()
       end
     end
@@ -3979,6 +4194,61 @@ defmodule VFS.ContractsTest do
         map(member_of([:max_byte, :maxbytes, :limit, :max_depth]), &[{&1, 1} | good])
       end)
     ])
+  end
+
+  defp well_formed_walk_opts do
+    list_of(
+      one_of([
+        tuple({constant(:max_depth), one_of([integer(0..3), constant(:infinity)])}),
+        tuple({member_of([:include_dirs, :strict]), boolean()})
+      ]),
+      max_length: 4
+    )
+  end
+
+  # Shapes an option list takes when it comes from a tool call or a
+  # decoded config: a map, string keys, a bare flag, a typo'd key, a
+  # value of the wrong type, an improper list.
+  defp malformed_walk_opts do
+    one_of([
+      member_of([
+        %{strict: true},
+        %{},
+        nil,
+        :strict,
+        "strict",
+        1,
+        {:strict, true},
+        [:strict],
+        [{"strict", true}],
+        [{:strict, true} | :tail],
+        [{:strict, true, true}],
+        [stric: true],
+        [strict: 1],
+        [strict: nil],
+        [strict: "true"],
+        [include_dirs: :yes],
+        [max_depth: 1.0],
+        [max_depth: -1],
+        [max_depth: nil],
+        [max_depth: "1"],
+        [strict: true, max_depth: 1.0],
+        [max_depth: 1, max_depth: 1.0]
+      ]),
+      map_of(member_of([:strict, :max_depth, :include_dirs]), boolean(), max_length: 2),
+      list_of(tuple({atom(:alphanumeric), term()}), max_length: 3)
+    ])
+  end
+
+  # The documented options of `VFS.walk/3`, restated here and not read
+  # from the code under test.
+  defp valid_walk_opts?(opts) do
+    is_list(opts) and not List.improper?(opts) and
+      Enum.all?(opts, fn
+        {:max_depth, depth} -> depth == :infinity or (is_integer(depth) and depth >= 0)
+        {key, value} when key in [:include_dirs, :strict] -> is_boolean(value)
+        _ -> false
+      end)
   end
 
   defp well_formed_bound_opts do
