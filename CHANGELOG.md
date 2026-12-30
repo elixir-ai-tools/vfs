@@ -14,23 +14,316 @@ is prepared.
 
 ## [Unreleased]
 
-Additions requested by the `lua` package (issue #4). Nothing here changes an
-existing `VFS.Mountable` callback; a backend written against 0.1.0 keeps
-working unchanged.
+Four additions for agent tools: append to a file, rename a file, read or diff
+a whole filesystem in one call, and ask what the mount that owns a path can
+do. `VFS.Memory` keeps a directory index, which makes walks about five times
+faster and bulk writes linear.
+
+Read "Changed" before upgrading; this release has breaking changes.
+
+- **Backend authors:** a `defimpl VFS.Mountable` that has `use VFS.Skeleton`
+  and no `walk/3` of its own keeps working unchanged. One without the skeleton
+  needs one new line, and one with its own `walk/3` has a new option to honour.
+- **Mount tables:** a path with a mount beneath it is now a directory to every
+  operation, which changes results and error kinds at such paths.
+- **`VFS.Memory`:** the struct must no longer be edited or compared by hand,
+  and `VFS.Memory.new/1` and `VFS.mount/3` reject bad arguments differently.
+
+### Highlights
+
+#### Append to a file
+
+[`VFS.append_file/3`](`VFS.append_file/3`) adds bytes to the end of a file and
+creates the file if it is missing.
+
+```elixir
+fs = VFS.Memory.new()
+{:ok, fs} = VFS.append_file(fs, "/run.log", "step 1 ok\n")
+{:ok, fs} = VFS.append_file(fs, "/run.log", "step 2 ok\n")
+{:ok, log, _fs} = VFS.read_file(fs, "/run.log")
+log
+#=> "step 1 ok\nstep 2 ok\n"
+```
+
+Errors are those of `VFS.write_file/4` at the same path, and on an error
+nothing is written. `content` must be a binary; anything else raises
+`ArgumentError`. On `VFS.Memory` a run of appends costs work in proportion to
+the bytes appended, as long as nothing reads the whole file in between: a loop
+that appends a line and then reads the whole log is still quadratic. On a backend without an append of its own, each append
+reads and rewrites the whole file. Appending is a new `VFS.Mountable` callback:
+see "Changed".
+([#9](https://github.com/ivarvong/vfs/pull/9))
+
+Read more: [`VFS.append_file/3`](`VFS.append_file/3`),
+[`VFS.Default.append_file/3`](`VFS.Default.append_file/3`).
+
+#### Rename a file
+
+[`VFS.rename/3`](`VFS.rename/3`) moves one regular file to another path owned
+by the same mount, replacing a file already at the target.
+
+```elixir
+fs = VFS.Memory.new(%{"/draft.txt" => "notes"})
+{:ok, fs} = VFS.rename(fs, "/draft.txt", "/final/note.txt")
+{:ok, names, _fs} = VFS.readdir(fs, "/final")
+names
+#=> ["note.txt"]
+```
+
+It is a read, a write and a remove, so it works on every backend that can
+write and remove, and it is not atomic on a backend that keeps its data
+outside its struct. Across mounts it returns `:exdev` and changes nothing.
+Directories are not moved: a directory at either path is `:eisdir`, also
+across mounts. A missing source is `:enoent`.
+([#10](https://github.com/ivarvong/vfs/pull/10))
+
+Read more: [`VFS.rename/3`](`VFS.rename/3`).
+
+#### Read or diff a whole filesystem
+
+[`VFS.contents/2`](`VFS.contents/2`) reads every regular file into a map of
+path to contents, across mounts. [`VFS.diff/3`](`VFS.diff/3`) reports what
+changed between two filesystem values, for example before and after an agent
+step.
+
+```elixir
+before = VFS.Memory.new(%{"/a.txt" => "1", "/old.txt" => "x"})
+{:ok, later} = VFS.write_file(before, "/a.txt", "2")
+{:ok, later} = VFS.rm(later, "/old.txt")
+{:ok, later} = VFS.write_file(later, "/report.txt", "ok")
+
+{:ok, changes, {_before, _later}} = VFS.diff(before, later)
+changes
+#=> %{added: %{"/report.txt" => "ok"}, changed: %{"/a.txt" => "2"}, removed: ["/old.txt"]}
+
+{:ok, files, _later} = VFS.contents(later)
+files
+#=> %{"/a.txt" => "2", "/report.txt" => "ok"}
+```
+
+- Both take `:max_entries`, `:max_files` and `:max_bytes` (a non-negative
+  integer or `:infinity`, the default). A bound that is passed returns
+  `:einval` with `:path` set to the entry that crossed it; a malformed option
+  returns `:einval` with `path: nil`. Against a backend you do not control, set
+  `:max_entries` and `:max_bytes` together.
+- Both are all or nothing. If a directory cannot be listed, an entry cannot be
+  `stat`'ed or a file cannot be read, the call returns that error and no
+  partial result. Pass `strict: false` to leave out what cannot be listed
+  instead.
+- Known gaps, both with no error: through a mount table, files can be left
+  out under a directory that has a mount beneath it when the backend above
+  contradicts itself about that directory
+  ([#17](https://github.com/ivarvong/vfs/issues/17)); and a backend whose own
+  `walk/3` ignores `:strict` leaves out what it cannot list.
+
+([#12](https://github.com/ivarvong/vfs/pull/12),
+[#16](https://github.com/ivarvong/vfs/pull/16))
+
+Read more: [`VFS.contents/2`](`VFS.contents/2`), [`VFS.diff/3`](`VFS.diff/3`).
+
+#### Capabilities of the mount that owns a path
+
+`VFS.capabilities/1` of a mount table gives only what all its mounts share.
+[`VFS.capabilities_at/2`](`VFS.capabilities_at/2`) gives the capabilities of
+the mount that owns one path, and
+[`VFS.has_capabilities_at?/3`](`VFS.has_capabilities_at?/3`) is the predicate
+for a gate.
+
+```elixir
+fs = VFS.new() |> VFS.mount("/work", VFS.Memory.new())
+VFS.has_capabilities_at?(fs, "/work/out.txt", :write)
+#=> true
+VFS.has_capabilities_at?(fs, "/etc/passwd", :write)
+#=> false
+```
+
+A directory that exists only because a mount sits beneath it, and that no
+mount owns, has exactly `:read`; any other path no mount owns has none.
+([#8](https://github.com/ivarvong/vfs/pull/8),
+[#13](https://github.com/ivarvong/vfs/pull/13))
+
+Read more: [`VFS.capabilities_at/2`](`VFS.capabilities_at/2`).
+
+### Performance
+
+Measured on `VFS.Memory`, 0.1.0 against this release, on one machine
+([#7](https://github.com/ivarvong/vfs/pull/7)):
+
+- Walking a tree is five to seven times faster: 1,000 files in 0.83 ms, down
+  from 5.9 ms; through a mount table 1.4 ms, down from 6.6 ms
+  (`bench/walk.exs`).
+- Writing files one at a time, and `VFS.Memory.new/1` with a seed, take time
+  linear in the number of files instead of quadratic: 8,000 writes in 12 ms,
+  down from 458 ms; `new/1` with 8,000 files in 8 ms, down from 988 ms.
+- A lookup of a missing path no longer depends on the number of files: 0.3 µs
+  at 8,000 files, down from 197 µs.
+- Slower: paths thousands of directories deep. `VFS.Memory.new/1` with one
+  path 4,000 directories deep takes 39 ms, up from 0.15 ms.
+
+### Changed
+
+**For backend authors**
+
+- **Breaking:** `VFS.Mountable` has a new callback, `append_file/3`. A
+  `defimpl` that has `use VFS.Skeleton` inherits a default and needs no
+  change. One that does not used to compile cleanly; it now compiles with a
+  warning (an error under `--warnings-as-errors`) and raises
+  `UndefinedFunctionError` when an append reaches it. Add this line, or an
+  implementation of your own:
+
+  ```elixir
+  def append_file(impl, path, content), do: VFS.Default.append_file(impl, path, content)
+  ```
+
+  The default reads the whole file and writes it back (not atomic on a
+  backend whose data lives outside its struct), and refuses with `:erofs`
+  when `capabilities/1` has no `:write`. A backend that refuses writes with
+  another kind, accepts writes without listing `:write`, or wraps a mount
+  table should implement the callback itself. The `:write` capability now also
+  promises `append_file/3`.
+  ([#9](https://github.com/ivarvong/vfs/pull/9))
+- **Breaking:** `walk/3` takes a `:strict` option, and with `strict: true` its
+  elements may be `{:error, %VFS.Error{}}` as well as `{path, %VFS.Stat{}}`. A backend that
+  uses the skeleton's `walk/3` or delegates to `VFS.Default.walk/3` needs no
+  change. A backend with its own `walk/3` must, when
+  `VFS.Default.strict?(opts)` is true, yield `{:error, %VFS.Error{}}` for a
+  root, directory or entry it cannot list instead of leaving it out; the least
+  it must do is yield `[{:error, err}]` when `stat/2` of the root fails. One
+  that ignores the option keeps working, but `VFS.contents/2` and `VFS.diff/3`
+  then silently leave out what it could not list. Without `:strict` a walk
+  yields what it did before, and must not yield error elements: a mount table
+  now passes such an element on where it used to raise `FunctionClauseError`.
+  ([#16](https://github.com/ivarvong/vfs/pull/16))
+
+**Mount tables: a path with a mount beneath it is a directory**
+
+These concern a `%VFS{}` mount table and a path that has a mount beneath it,
+such as `/x` when something is mounted at `/x/y`. A single backend used on its
+own, and paths with no mount beneath them, behave as before. The rules and
+their limits are in the [`VFS` module documentation](`m:VFS#module-synthetic-directories`).
+([#13](https://github.com/ivarvong/vfs/pull/13))
+
+- **Breaking:** a backend file at such a path is hidden. With a file `/x` in
+  the backend mounted at `/` and a mount at `/x/y`, `stat` used to report a
+  regular file, `read_file` returned its bytes, `walk` listed it, and
+  `write_file` and `rm` succeeded. Now `stat` reports a directory, `readdir`
+  lists `["y"]`, `walk` does not list `/x`, and `read_file`, `write_file` and
+  `rm` return `:eisdir`. The file is still in its backend and is reachable
+  again after `VFS.umount(fs, "/x/y")`. Until then nothing can be created
+  directly in `/x` either (`:enotdir`). Move the file or the mount if you need
+  both.
+- **Breaking:** `rm` with `recursive: true` on such a path returns `:exdev`
+  and removes nothing, and so does `rm(fs, "/", recursive: true)` on any table
+  with a mount below the root. It used to empty the part held by the backend
+  that owns the path and return `:ok` (or `:enoent` when that backend held
+  nothing there). Remove each mount's contents separately, or remove a mount
+  with `VFS.umount/2`.
+
+  ```elixir
+  fs = VFS.new() |> VFS.mount("/", outer) |> VFS.mount("/x/y", inner)
+  # before
+  {:ok, fs} = VFS.rm(fs, "/x", recursive: true)
+  # after
+  {:error, %VFS.Error{kind: :exdev}} = VFS.rm(fs, "/x", recursive: true)
+  ```
+
+- **Breaking:** other results at such a path changed. A caller that matches
+  on `:enoent` or `:erofs` there no longer matches.
+
+  | Call | 0.1.0 | Now |
+  |---|---|---|
+  | `read_file`, `stream_read`; nothing there in the owning backend, or no owning mount | `:enoent` | `:eisdir` |
+  | `rm` without `recursive`; same cases | `:enoent` | `:eisdir` |
+  | `write_file`; nothing there in the owning backend | `:ok`, a file above the mount | `:eisdir` |
+  | `write_file`; no owning mount | `:enoent` | `:eisdir` |
+  | `mkdir`; nothing there in the owning backend | `:ok`, a directory in that backend | `:eexist` |
+  | `mkdir`; no owning mount | `:enoent` | `:eexist` |
+  | `mkdir` with `parents: true` | `:enoent` (no owning mount) or `:eexist` (a backend file there) | `:ok`, creates nothing |
+  | `mkdir(fs, "/x/new")` when a mount owns `/x` and its backend has no `/x` | `:enoent` | `:ok` |
+  | `write_file`, `rm`, `mkdir` under a read-only owning mount | `:erofs` | as in the rows above; `rm` with `recursive: true` is `:exdev` |
+
+  Not changed: with no mount that owns `/x`, `write_file` and `mkdir` of
+  `/x/new` still return `:enoent`.
+
+- **Breaking:** `stat` on such a path always succeeds with a directory. When
+  the owning backend does not hold a directory there, the stat is synthetic
+  (`size: 0`, `mode: nil`, `mtime` the Unix epoch), and a backend error such
+  as `:eacces` or `:eio` is no longer returned by `stat`. `readdir` on the
+  same path still returns those errors.
+
+**`VFS.Memory`**
+
+- **Breaking:** the struct has a new field, `children` (the directory index).
+  `VFS.Memory.new() == %VFS.Memory{}` is now `false`; compare against
+  `VFS.Memory.new()`.
+- **Breaking:** do not edit `tree` or `dirs` of a `VFS.Memory` value that came
+  from `new/1` or has been used. It used to work. Now `readdir` and `walk` do
+  not list a file added that way, and `exists?` and `stat` do not see a
+  directory it would create, while reading the file by its path still
+  succeeds. Change contents with `write_file`, `mkdir` and `rm`, or rebuild
+  with `VFS.Memory.new/1`. A struct written by hand (`%VFS.Memory{tree: ...}`)
+  or saved by 0.1.0 with `:erlang.term_to_binary/1` is still accepted: its
+  first operation builds the index, so keep the struct that operation
+  returns.
+  ([#7](https://github.com/ivarvong/vfs/pull/7))
+
+**Arguments to `VFS.Memory.new/1` and `VFS.mount/3`**
+
+- **Breaking:** `VFS.Memory.new/1` rejects every struct with `ArgumentError`.
+  A `MapSet` or `Stream` of `{path, contents}` pairs used to build a backend
+  with those files, and a `Range` an empty one. Pass a plain map:
+
+  ```elixir
+  # before
+  VFS.Memory.new(MapSet.new([{"/a", "x"}]))
+  # after
+  VFS.Memory.new(Map.new([{"/a", "x"}]))
+  ```
+
+  ([#11](https://github.com/ivarvong/vfs/pull/11))
+- **Breaking:** `VFS.Memory.new/1` given a list, `nil` or another term that is
+  not a map, and `VFS.mount/3` given a third argument that is not a struct,
+  raise `ArgumentError`. They used to raise `FunctionClauseError`. Rescue
+  `ArgumentError` instead.
+  ([#11](https://github.com/ivarvong/vfs/pull/11))
+- **Breaking, if you match on message text:** the `ArgumentError` messages of
+  `VFS.Memory.new/1` changed. They start with `VFS.Memory.new/1 seed ...`
+  (it was `VFS.Memory seed ...`), a relative seed path is reported as
+  ``VFS.Memory.new/1 seed paths must be absolute (start with `/`), got: "notes.txt"``,
+  and a rejected key or value is described by its shape (`got: a list of
+  length 1`, `got: an atom`) and no longer printed, so file contents do not
+  reach logs. Atom keys and seed paths are still printed. The messages of
+  `VFS.Path.normalize/1` and of `VFS.mount/3` for a struct without an
+  implementation are unchanged.
+  ([#11](https://github.com/ivarvong/vfs/pull/11))
 
 ### Added
 
-  - **`VFS.capabilities_at/2`**: the capabilities of the mount that owns a
-    path, where `capabilities/1` of a mount table gives only what all its
-    mounts share. Nested mount tables are followed. A synthetic directory
-    above a mountpoint has exactly `:read`; a path no mount owns has none.
-    A path that is not absolute raises `ArgumentError`, like in the other
-    helpers.
-  - **`VFS.has_capabilities_at?/3`**: the predicate over it, for a gate:
-    `VFS.has_capabilities_at?(fs, path, :write)` answers "does the mount
-    that owns this path accept writes?". Takes one capability or a list
-    (all must be present; an empty list is `true`), and raises
-    `ArgumentError` for anything else.
+- `walk/3` option `:strict` (default `false`). With `strict: true` the walk
+  yields `{:error, %VFS.Error{}}` for each directory it cannot list and each
+  entry it cannot `stat`, and continues. Match the error element first: a
+  loose `{path, _}` pattern takes `:error` for a path. `[:vfs, :walk, :stop]`'s
+  `entries` does not count error elements.
+  ([#16](https://github.com/ivarvong/vfs/pull/16))
+- `VFS.Default.append_file/3` and `VFS.Default.strict?/1`, for a `defimpl`
+  that does not use `VFS.Skeleton`.
+  ([#9](https://github.com/ivarvong/vfs/pull/9),
+  [#16](https://github.com/ivarvong/vfs/pull/16))
+- Telemetry events, one span per call, with no events from the reads, writes
+  and walks inside them:
+  - `[:vfs, :append_file, :start | :stop | :exception]`, metadata
+    `%{path, impl, bytes}`.
+  - `[:vfs, :rename, :start | :stop | :exception]`, metadata
+    `%{from, to, impl}`.
+  - `[:vfs, :contents, :start | :stop | :exception]`, metadata `%{impl, opts}`,
+    `:stop` measurements `%{duration, files, bytes}`.
+  - `[:vfs, :diff, :start | :stop | :exception]`, metadata
+    `%{impl, before_impl, opts}`, `:stop` measurements
+    `%{duration, added, changed, removed, bytes}`.
+
+  ([#9](https://github.com/ivarvong/vfs/pull/9),
+  [#10](https://github.com/ivarvong/vfs/pull/10),
+  [#12](https://github.com/ivarvong/vfs/pull/12))
 
 ## [0.1.0] - 2026-06-12
 
