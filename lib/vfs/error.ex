@@ -104,10 +104,7 @@ defmodule VFS.Error do
   human-readable message must follow, or logs name a path that does not
   exist in the user's view.
 
-  A message that is the default followed by `": "` and more text is the
-  default with detail appended: its default part is regenerated and the
-  detail kept. Any other custom message (one the backend set explicitly)
-  is preserved as it is.
+  A custom message (one the backend set explicitly) is preserved.
 
   ## Examples
 
@@ -115,30 +112,16 @@ defmodule VFS.Error do
       iex> Exception.message(err)
       ":enoent at /repo/x"
 
-      iex> err = VFS.Error.new(:exdev, path: "/x", message: ":exdev at /x: a mount sits below")
-      iex> VFS.Error.put_path(err, "/repo/x").message
-      ":exdev at /repo/x: a mount sits below"
-
       iex> err = VFS.Error.new(:eio, path: "/x", message: "disk on fire")
       iex> VFS.Error.put_path(err, "/repo/x").message
       "disk on fire"
   """
   @spec put_path(t(), String.t()) :: t()
   def put_path(%__MODULE__{} = err, path) when is_binary(path) do
-    old = default_message(err.kind, err.path)
-    new = default_message(err.kind, path)
-
     message =
-      cond do
-        err.message == old ->
-          new
-
-        is_binary(err.message) and String.starts_with?(err.message, old <> ": ") ->
-          new <> String.replace_prefix(err.message, old, "")
-
-        true ->
-          err.message
-      end
+      if err.message == default_message(err.kind, err.path),
+        do: default_message(err.kind, path),
+        else: err.message
 
     %{err | path: path, message: message}
   end
