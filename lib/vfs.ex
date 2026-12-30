@@ -708,6 +708,9 @@ defmodule VFS do
   In a mount table, a path with a mount below it (a synthetic directory
   — see the moduledoc) lists the mount names beneath it, merged with the
   backend's own entries when the backend above holds a directory there.
+  A name that is both is listed once. A list from the backend comes back
+  as a sorted list; a `Stream` stays a lazy `Stream`, with the mount
+  names first (sorted) and then the backend's other names in its order.
   A backend that holds nothing there, or a file (`:enoent` / `:enotdir`),
   contributes nothing; any other backend error (`:eacces`, `:eio`) is
   returned, since answering with the mount names alone would silently
@@ -2032,7 +2035,9 @@ defimpl VFS.Mountable, for: VFS do
   # When the backend's listing is a bounded list, merge with synthetic
   # children, dedup, and sort — matches the bounded-readdir convention.
   # When it's a Stream (paginated, unbounded), prepend synthetic children
-  # then concat the stream — preserves laziness so consumers can `Stream.take`.
+  # then concat the stream without the names already given — preserves
+  # laziness so consumers can `Stream.take`, and a name that is both a
+  # backend entry and a mountpoint is still one entry.
   defp merge_entries(real, synthetic) when is_list(real) do
     # synthetic is the small list (mountpoint names); ++ stays cheap.
     # vfs:audit-ok
@@ -2040,7 +2045,8 @@ defimpl VFS.Mountable, for: VFS do
   end
 
   defp merge_entries(real, synthetic) do
-    Stream.concat(Enum.sort(synthetic), real)
+    # synthetic is the small list (mountpoint names), so `in` stays cheap.
+    Stream.concat(Enum.sort(synthetic), Stream.reject(real, &(&1 in synthetic)))
   end
 
   # No mount is at, above or below the root, so `stat/2` of it is
