@@ -3438,6 +3438,52 @@ defmodule VFS.ContractsTest do
       end
     end
 
+    # The message gives the shape of what was passed. Options come from
+    # tool calls and config, and a value may be a credential in any
+    # shape: nothing of it is printed, whatever its type. (An unknown
+    # *key* is printed, capped, so that a typo is named.)
+    property "no part of a bad value or of options that are not a keyword list is printed" do
+      fs = VFS.Memory.new(%{"/a" => "1"})
+
+      secrets = [
+        :tok_SECRET_8841,
+        "tok_SECRET_8841",
+        ~c"tok_SECRET_8841",
+        %{tok_SECRET_8841: 1},
+        %{"tok_SECRET_8841" => "tok_SECRET_8841"},
+        %{1 => :tok_SECRET_8841},
+        [tok_SECRET_8841: 1],
+        [:tok_SECRET_8841],
+        {:tok_SECRET_8841, "tok_SECRET_8841"},
+        8_841_884_188_418_841,
+        -8_841_884_188_418_841,
+        8841.8841
+      ]
+
+      not_keyword = [
+        [{"strict", :tok_SECRET_8841}],
+        [{:strict, true} | :tok_SECRET_8841],
+        [{:strict, true}, "tok_SECRET_8841"],
+        [{:strict, true, :tok_SECRET_8841}]
+      ]
+
+      check all key <- member_of([:max_depth, :include_dirs, :strict]),
+                secret <- member_of(secrets),
+                # A large non-negative integer is a valid depth.
+                not (key == :max_depth and is_integer(secret) and secret >= 0),
+                good <- well_formed_walk_opts(),
+                opts <-
+                  member_of(
+                    [[{key, secret} | good], good ++ [{key, secret}]] ++
+                      not_keyword ++ (secrets -- [[tok_SECRET_8841: 1]])
+                  ) do
+        error = assert_raise ArgumentError, fn -> VFS.walk(fs, "/", opts) end
+        assert error.message =~ "VFS.walk/3"
+        refute error.message =~ "SECRET"
+        refute error.message =~ "8841"
+      end
+    end
+
     test "the three reports of issue #24" do
       fs = VFS.Test.DeniedDir.new(VFS.Memory.new(%{"/a" => "1", "/d/b" => "2"}), ["/d"])
 

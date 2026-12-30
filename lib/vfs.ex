@@ -938,7 +938,8 @@ defmodule VFS do
   This is the check of the `VFS.walk/3` helper. A direct call to
   `VFS.Mountable.walk/3` or `VFS.Default.walk/3` does not check: there
   an unknown key is ignored, `:strict` is read by truthiness, and a bad
-  `:max_depth` raises during enumeration.
+  `:max_depth` raises `FunctionClauseError` if the walk gets as far as
+  reading it (not when the root is a file or does not exist).
 
   ## What cannot be listed
 
@@ -1062,7 +1063,8 @@ defmodule VFS do
     # Checked here, before the span and before any backend is called: an
     # option nobody reads is a walk the caller did not ask for (a
     # misspelled `:strict` is a lenient walk), and a bad `:max_depth`
-    # would otherwise raise in the middle of the enumeration.
+    # is otherwise a `FunctionClauseError` from `VFS.Default`, or goes
+    # unnoticed when the root is not a directory.
     :ok = check_walk_opts!(opts)
     meta = %{root: root, impl: impl_module(impl), opts: opts}
     inner = Mountable.walk(impl, root, opts)
