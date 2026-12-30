@@ -735,8 +735,11 @@ defmodule VFS do
   A `%VFS{}` mount table materializes each mount in turn, passing `opts`
   to every one unchanged, and stops at the first that fails. That error
   comes back with `:mount` set and, when the backend named a `:path`,
-  the path in the caller's view (the mountpoint joined on) — the same
-  path every other op reports for that place.
+  the path in the caller's view: the backend's path, normalized, with
+  the mountpoint joined on, so it is always under that mountpoint. It
+  is the path that failed inside that mount; when mounts overlap,
+  another mount may be the one that answers a lookup of it. An error
+  that names no path keeps `path: nil`.
 
   ## Examples
 
@@ -1959,13 +1962,15 @@ defimpl VFS.Mountable, for: VFS do
         {:ok, new_backend} ->
           {:cont, {:ok, VFS.__put_mount__(acc, mp, new_backend)}}
 
-        # A backend's own materialize may fail without naming a path.
-        {:error, %Error{path: nil} = err} ->
-          {:halt, {:error, Error.put_mount(err, mp)}}
-
-        {:error, %Error{path: sub_path} = err} ->
-          full = VFS.Path.join(mp, VFS.__strip_leading__(sub_path))
+        {:error, %Error{path: "/" <> _ = sub_path} = err} ->
+          full = under_mount(mp, sub_path)
           {:halt, {:error, err |> Error.put_path(full) |> Error.put_mount(mp)}}
+
+        # A backend's own materialize may fail without naming a path, or
+        # name one that is not an absolute binary. There is nothing to
+        # join; the error is still the caller's to see.
+        {:error, %Error{} = err} ->
+          {:halt, {:error, Error.put_mount(err, mp)}}
       end
     end)
   end
@@ -2094,17 +2099,19 @@ defimpl VFS.Mountable, for: VFS do
     backend
     |> VFS.Mountable.walk(sub, opts)
     |> Stream.flat_map(fn
-      # Only a strict walk yields these. A backend's own walk may report
-      # an error that names no path; there is nothing to route it by.
-      {:error, %Error{path: nil} = err} ->
-        [{:error, Error.put_mount(err, mp)}]
-
-      {:error, %Error{path: sub_path} = err} ->
-        full = VFS.Path.join(mp, VFS.__strip_leading__(sub_path))
+      # Only a strict walk yields these.
+      {:error, %Error{path: "/" <> _ = sub_path} = err} ->
+        full = under_mount(mp, sub_path)
 
         if owned?(vfs, full, mp) and not answered_by_synthetic_dir?(vfs, full, err),
           do: [{:error, err |> Error.put_path(full) |> Error.put_mount(mp)}],
           else: []
+
+      # A backend's own walk may report an error that names no path, or
+      # one that is not an absolute binary; there is nothing to route it
+      # by.
+      {:error, %Error{} = err} ->
+        [{:error, Error.put_mount(err, mp)}]
 
       {sub_path, stat} ->
         full = VFS.Path.join(mp, VFS.__strip_leading__(sub_path))
@@ -2113,6 +2120,13 @@ defimpl VFS.Mountable, for: VFS do
           do: [{full, stat}],
           else: []
     end)
+  end
+
+  # A path a backend reported in an error, in the caller's view. The
+  # backend's path is normalized first (which clamps `..` at the root)
+  # so that the result is under the mountpoint whatever it reported.
+  defp under_mount(mp, "/" <> _ = sub_path) do
+    VFS.Path.join(mp, VFS.__strip_leading__(VFS.Path.normalize(sub_path)))
   end
 
   # False when `full` resolves to a different mount: the path is

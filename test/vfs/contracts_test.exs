@@ -391,19 +391,22 @@ defmodule VFS.ContractsTest do
   #
   # `%VFS.Error{}` documents `:path` as "the path that failed, in the
   # user's view". A backend reports paths in its own namespace; the mount
-  # table joins the mountpoint on, at every nesting depth, exactly as it
-  # does for `stat/2` — so the path in a `materialize/2` error is one the
-  # caller can hand straight back to any other op.
+  # table joins the mountpoint on, at every nesting depth. Whatever the
+  # backend reports, the result is under the mountpoint — a `..` or a
+  # doubled slash in a backend's path does not name a place outside the
+  # mount — and a path the table cannot route by (not an absolute
+  # binary) is handed back as it came, never a raise.
   describe "materialize errors: :path is in the caller's view" do
-    property "the path is the mountpoint chain joined with the backend's path, as stat reports it" do
-      check all chain <- list_of(materialize_mountpoint_gen(), min_length: 1, max_length: 4),
-                segments <- list_of(member_of(["blobs", "abc", "a", "x.txt"]), max_length: 3),
+    property "the path is the mountpoint chain joined with the backend's normalized path" do
+      check all chain <- mountpoint_chain_gen(),
+                segments <- backend_path_segments_gen(),
                 opts <- materialize_opts_gen(),
-                max_runs: 200 do
+                max_runs: 300 do
         backend_path = "/" <> Enum.join(segments, "/")
-        fs = nest_in_tables(VFS.Test.MaterializeFails.new(path: backend_path), chain)
+        error = VFS.Error.new(:eio, path: backend_path)
+        fs = nest_in_tables(VFS.Test.MaterializeFails.new(error: error), chain)
 
-        expected = Enum.reduce(chain, backend_path, &join_under/2)
+        expected = Enum.reduce(chain, model_normalize(segments), &join_under/2)
         outermost = List.last(chain)
 
         assert {:error, %VFS.Error{kind: :eio} = err} = VFS.materialize(fs, opts)
@@ -411,26 +414,39 @@ defmodule VFS.ContractsTest do
         assert err.mount == outermost
         assert err.message == ":eio at #{expected}"
 
-        # The same place, asked about through a point lookup.
-        assert {:error, %VFS.Error{} = stat_err} = VFS.stat(fs, expected)
-        assert err.path == stat_err.path
-        assert err.mount == stat_err.mount
+        # Nothing else is mounted in these tables, so the reported path
+        # must route back to the backend that failed: a point lookup of
+        # it reaches that backend (whose `stat/2` always fails) and the
+        # table reports the same path and mount. This shows the path is
+        # one the table resolves to that mount, not that every op in
+        # every table agrees — a sibling mount can own the path instead.
+        assert {:error, %VFS.Error{path: ^expected, mount: ^outermost}} = VFS.stat(fs, expected)
       end
     end
 
-    property "an error that names no path keeps path nil and gets the outermost mount" do
-      check all chain <- list_of(materialize_mountpoint_gen(), min_length: 1, max_length: 4) do
-        fs = nest_in_tables(VFS.Test.MaterializeFails.new(), chain)
+    property "a path that is not an absolute binary comes back as it is, with the mount set" do
+      check all chain <- mountpoint_chain_gen(),
+                path <- unroutable_path_gen() do
+        error = %VFS.Error{kind: :eio, path: path, message: "as reported"}
+        fs = nest_in_tables(VFS.Test.MaterializeFails.new(error: error), chain)
 
-        assert {:error, %VFS.Error{kind: :eio, path: nil} = err} = VFS.materialize(fs)
+        assert {:error, %VFS.Error{kind: :eio} = err} = VFS.materialize(fs)
+        assert err.path == path
         assert err.mount == List.last(chain)
-        assert err.message == ":eio"
+        assert err.message == "as reported"
       end
+    end
+
+    test "an error that names no path keeps its default message" do
+      fs = VFS.mount(VFS.new(), "/repo", VFS.Test.MaterializeFails.new())
+
+      assert {:error, %VFS.Error{kind: :eio, path: nil, mount: "/repo", message: ":eio"}} =
+               VFS.materialize(fs)
     end
 
     test "a backend's custom message survives the path rewrite" do
-      backend = VFS.Test.MaterializeFails.new(path: "/blobs/abc", message: "disk on fire")
-      fs = nest_in_tables(backend, ["/repo", "/out"])
+      error = VFS.Error.new(:eio, path: "/blobs/abc", message: "disk on fire")
+      fs = nest_in_tables(VFS.Test.MaterializeFails.new(error: error), ["/repo", "/out"])
 
       assert {:error, %VFS.Error{path: "/out/repo/blobs/abc", mount: "/out"} = err} =
                VFS.materialize(fs)
@@ -439,12 +455,92 @@ defmodule VFS.ContractsTest do
     end
 
     test "mounts before the failing one do not change the path" do
+      error = VFS.Error.new(:eio, path: "/blobs/abc")
+
       fs =
         VFS.new()
         |> VFS.mount("/a", VFS.Memory.new(%{"/blobs/abc" => "x"}))
-        |> VFS.mount("/repo", VFS.Test.MaterializeFails.new(path: "/blobs/abc"))
+        |> VFS.mount("/repo", VFS.Test.MaterializeFails.new(error: error))
 
       assert {:error, %VFS.Error{path: "/repo/blobs/abc", mount: "/repo"}} = VFS.materialize(fs)
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: a mount table hands materialize's opts to every mount
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # `VFS.materialize/2` says a table passes `opts` to each mount
+  # unchanged. The test backend reports the options it was handed.
+  describe "materialize: a mount table passes opts to every mount unchanged" do
+    property "each mount, at every nesting depth, receives the caller's opts" do
+      check all chain <- mountpoint_chain_gen(),
+                opts <- materialize_opts_gen() do
+        succeeds = VFS.Test.MaterializeFails.new(error: nil)
+
+        fs =
+          VFS.new()
+          |> VFS.mount("/first", succeeds)
+          |> VFS.mount("/second", nest_in_tables(succeeds, chain))
+
+        assert {:ok, _fs} = VFS.materialize(fs, opts)
+        assert_received {:materialize, ^opts}
+        assert_received {:materialize, ^opts}
+        refute_received {:materialize, _}
+      end
+    end
+
+    property "the mount that fails received them too" do
+      check all chain <- mountpoint_chain_gen(),
+                opts <- materialize_opts_gen() do
+        fs = nest_in_tables(VFS.Test.MaterializeFails.new(), chain)
+
+        assert {:error, %VFS.Error{kind: :eio}} = VFS.materialize(fs, opts)
+        assert_received {:materialize, ^opts}
+        refute_received {:materialize, _}
+      end
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: a strict walk's error elements name the caller's path too
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # The same rewrite, for the `{:error, %VFS.Error{}}` elements a
+  # backend's strict walk yields through a mount table: under the
+  # mountpoint whatever the backend reports, and never a raise for a
+  # path the table cannot route by.
+  describe "strict walk errors through a mount table: :path is in the caller's view" do
+    property "the path is the mountpoint chain joined with the backend's normalized path" do
+      check all chain <- mountpoint_chain_gen(),
+                segments <- backend_path_segments_gen() do
+        error = VFS.Error.new(:eio, path: "/" <> Enum.join(segments, "/"))
+        fs = nest_in_tables(VFS.Test.MaterializeFails.new(walk: [{:error, error}]), chain)
+
+        expected = Enum.reduce(chain, model_normalize(segments), &join_under/2)
+
+        assert [{:error, %VFS.Error{kind: :eio} = err}] =
+                 fs |> VFS.walk("/", strict: true) |> Enum.to_list()
+
+        assert err.path == expected
+        assert err.mount == List.last(chain)
+        assert err.message == ":eio at #{expected}"
+      end
+    end
+
+    property "a path that is not an absolute binary comes back as it is, with the mount set" do
+      check all chain <- mountpoint_chain_gen(),
+                path <- unroutable_path_gen() do
+        error = %VFS.Error{kind: :eio, path: path, message: "as reported"}
+        fs = nest_in_tables(VFS.Test.MaterializeFails.new(walk: [{:error, error}]), chain)
+
+        assert [{:error, %VFS.Error{kind: :eio} = err}] =
+                 fs |> VFS.walk("/", strict: true) |> Enum.to_list()
+
+        assert err.path == path
+        assert err.mount == List.last(chain)
+        assert err.message == "as reported"
+      end
     end
   end
 
@@ -4230,26 +4326,59 @@ defmodule VFS.ContractsTest do
     Enum.reject(pairs, fn {p, _} -> p in bad end)
   end
 
-  defp materialize_mountpoint_gen do
-    gen all segments <- list_of(member_of(["repo", "out", "m", "data"]), max_length: 2) do
-      "/" <> Enum.join(segments, "/")
-    end
+  # Innermost first: the backend is mounted at the head, that table at
+  # the next mountpoint, and so on outwards.
+  defp mountpoint_chain_gen do
+    mountpoint =
+      gen all segments <- list_of(member_of(["repo", "out", "m", "data"]), max_length: 2) do
+        "/" <> Enum.join(segments, "/")
+      end
+
+    list_of(mountpoint, min_length: 1, max_length: 4)
   end
 
-  # `materialize/2` documents no options of its own; the table hands the
-  # same keyword list to every mount, so the contract holds for any.
+  # Joined with "/" behind a leading "/": an empty segment is a doubled
+  # (or leading double, or trailing) slash.
+  defp backend_path_segments_gen do
+    list_of(member_of(["blobs", "abc", "a", "x.txt", "..", ".", ""]), max_length: 5)
+  end
+
+  # What a backend that breaks the path contract might put in `:path`.
+  defp unroutable_path_gen do
+    one_of([
+      constant(nil),
+      constant(""),
+      member_of(["blobs/abc", "../x", "./x", " /x", "x"]),
+      atom(:alphanumeric),
+      integer(),
+      constant(~c"/x"),
+      constant({"/x"})
+    ])
+  end
+
+  # `materialize/2` documents no options of its own, so any keyword list
+  # stands for what a caller might pass on to its backends.
   defp materialize_opts_gen do
     list_of(tuple({member_of([:ref, :depth, :timeout]), integer()}), max_length: 2)
   end
 
-  # `chain` is innermost-first: the backend is mounted at the head, that
-  # table at the next mountpoint, and so on outwards.
   defp nest_in_tables(backend, chain) do
     Enum.reduce(chain, backend, fn mp, inner -> VFS.mount(VFS.new(), mp, inner) end)
   end
 
-  # Model of the join, written without VFS.Path: both sides are already
-  # normalized and absolute.
+  # Models of normalization and of the join, written without VFS.Path.
+  # `..` at the root stays at the root.
+  defp model_normalize(segments) do
+    kept =
+      Enum.reduce(segments, [], fn
+        seg, acc when seg in ["", "."] -> acc
+        "..", acc -> Enum.drop(acc, 1)
+        seg, acc -> [seg | acc]
+      end)
+
+    "/" <> (kept |> Enum.reverse() |> Enum.join("/"))
+  end
+
   defp join_under("/", path), do: path
   defp join_under(mp, "/"), do: mp
   defp join_under(mp, path), do: mp <> path
