@@ -440,7 +440,7 @@ defmodule VFSTest do
       assert {:error, %Error{kind: :exdev, path: "/x", mount: "/"} = err} =
                VFS.rm(fs, "/x", recursive: true)
 
-      assert Exception.message(err) =~ ":exdev at /x"
+      assert Exception.message(err) =~ "a mount sits below this path"
       assert Exception.message(err) =~ "mount boundary"
 
       assert {:error, %Error{kind: :exdev, path: "/x", mount: nil}} =

@@ -496,6 +496,16 @@ defmodule VFS do
       file is at both `from` and `to`, and a file that was at `to` before
       has already been replaced, its old content gone.
 
+  An error never returns a filesystem value, so after one you hold only
+  the value you passed in: the one the write returned is discarded. If
+  the backend keeps its data outside its struct and a cache or a listing
+  inside it, that value no longer matches the store once the write has
+  succeeded and the remove has failed: the file is at `to` in the store,
+  and `exists?/2`, `stat/2`, `readdir/2`, `read_file/2` and `walk/3` on
+  the value you hold can all say it is not. After a failed rename on such
+  a backend, rebuild or refresh the backend value from its store before
+  you trust what it lists.
+
   Telemetry: `[:vfs, :rename, :start | :stop | :exception]` with
   `%{from, to, impl}`.
 
@@ -723,6 +733,10 @@ defmodule VFS do
   In a mount table, a path with a mount below it (a synthetic directory
   — see the moduledoc) lists the mount names beneath it, merged with the
   backend's own entries when the backend above holds a directory there.
+  A mount name is listed once, also when the backend lists it too. A
+  list from the backend comes back as a sorted list; a `Stream` stays a
+  lazy `Stream`, with the mount names first (sorted) and then the
+  backend's other names in its order.
   A backend that holds nothing there, or a file (`:enoent` / `:enotdir`),
   contributes nothing; any other backend error (`:eacces`, `:eio`) is
   returned, since answering with the mount names alone would silently
@@ -2047,7 +2061,11 @@ defimpl VFS.Mountable, for: VFS do
   # When the backend's listing is a bounded list, merge with synthetic
   # children, dedup, and sort — matches the bounded-readdir convention.
   # When it's a Stream (paginated, unbounded), prepend synthetic children
-  # then concat the stream — preserves laziness so consumers can `Stream.take`.
+  # then concat the stream without the names already given — preserves
+  # laziness so consumers can `Stream.take`, and a name that is both a
+  # backend entry and a mountpoint is still one entry. Names the backend
+  # itself repeats pass through: deduping them would mean remembering
+  # every name of a listing that may never end.
   defp merge_entries(real, synthetic) when is_list(real) do
     # synthetic is the small list (mountpoint names); ++ stays cheap.
     # vfs:audit-ok
@@ -2055,7 +2073,12 @@ defimpl VFS.Mountable, for: VFS do
   end
 
   defp merge_entries(real, synthetic) do
-    Stream.concat(Enum.sort(synthetic), real)
+    # Built once, outside the stream: a directory can have many
+    # mountpoint children and the listing many names. A plain map and
+    # not a `MapSet`: Dialyzer reports `MapSet.member?/2` on a set built
+    # here as `call_without_opaque` (as for `capabilities_at/2`).
+    mounted = Map.new(synthetic, &{&1, []})
+    Stream.concat(Enum.sort(synthetic), Stream.reject(real, &is_map_key(mounted, &1)))
   end
 
   # No mount is at, above or below the root, so `stat/2` of it is
@@ -2184,12 +2207,14 @@ defimpl VFS.Mountable, for: VFS do
   defp rm_synthetic_error(p, mp, recursive?) when recursive? in [false, nil],
     do: Error.new(:eisdir, path: p, mount: mp)
 
+  # The message names no path: `:path` is rewritten when this table is
+  # itself mounted in another, and a custom message is not.
   defp rm_synthetic_error(p, mp, _truthy) do
     Error.new(:exdev,
       path: p,
       mount: mp,
       message:
-        ":exdev at #{p}: a mount sits below this path; rm will not cross a mount boundary. " <>
+        ":exdev: a mount sits below this path; rm will not cross a mount boundary. " <>
           "Remove each mount's contents separately."
     )
   end

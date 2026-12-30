@@ -884,6 +884,51 @@ defmodule VFS.ContractsTest do
     end
   end
 
+  # rename/3 is a write then a remove, and an error returns no impl: the
+  # one the write returned is discarded. A backend with its files outside
+  # its struct and a listing inside it is then out of step with its own
+  # store: the store has the file at both paths, and the value the caller
+  # still holds does not know the target exists. Stated under "Atomicity"
+  # on `rename/3`. Closing it means returning an impl with an error, a
+  # new return shape for every caller. See issue #28.
+  describe "known limitation: after a rename whose remove fails, the held value can deny a file its store has" do
+    setup do
+      store = start_supervised!({Agent, fn -> %{"/a" => "A"} end})
+      %{store: store, held: VFS.Test.RemoteStore.new(store)}
+    end
+
+    @tag :known_limitation
+    test "the store has both paths; the value passed in does not see the target", ctx do
+      %{store: store, held: held} = ctx
+
+      assert {:error, %VFS.Error{kind: :eio, path: "/a"}} = VFS.rename(held, "/a", "/dir/b")
+      assert Agent.get(store, & &1) == %{"/a" => "A", "/dir/b" => "A"}
+
+      assert {false, _} = VFS.exists?(held, "/dir/b")
+      assert {:error, %VFS.Error{kind: :enoent}} = VFS.stat(held, "/dir/b")
+      assert {:error, %VFS.Error{kind: :enoent}} = VFS.read_file(held, "/dir/b")
+      assert {:ok, ["a"], _} = VFS.readdir(held, "/")
+      assert ["/a"] == held |> VFS.walk("/") |> Enum.map(&elem(&1, 0))
+      assert {:ok, %{"/a" => "A"}, _} = VFS.contents(held)
+
+      # What the docs tell the caller to do: build the value again.
+      rebuilt = VFS.Test.RemoteStore.new(store)
+      assert {:ok, %{"/a" => "A", "/dir/b" => "A"}, _} = VFS.contents(rebuilt)
+    end
+
+    @tag :known_limitation
+    test "the same through a mount table, which holds the backend value", ctx do
+      fs = VFS.new() |> VFS.mount("/m", ctx.held)
+
+      assert {:error, %VFS.Error{kind: :eio, path: "/m/a", mount: "/m"}} =
+               VFS.rename(fs, "/m/a", "/m/b")
+
+      assert Agent.get(ctx.store, & &1) == %{"/a" => "A", "/b" => "A"}
+      assert {false, _} = VFS.exists?(fs, "/m/b")
+      assert {:ok, ["a"], _} = VFS.readdir(fs, "/m")
+    end
+  end
+
   # ─────────────────────────────────────────────────────────────────────
   # CONTRACT: capabilities_at/2 answers for the mount that owns the path
   # ─────────────────────────────────────────────────────────────────────
@@ -1729,6 +1774,135 @@ defmodule VFS.ContractsTest do
   end
 
   # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: a streamed listing names a mountpoint child once
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # `readdir/2` through a mount table merges the covering backend's
+  # names with the mountpoint names below the directory. A backend that
+  # lists with a `Stream` (paginated, unbounded) gets the same answer as
+  # one that lists with a list: a name that is both a backend entry and
+  # a mountpoint is one entry. The merge stays lazy, so an endless
+  # listing still answers under `Stream.take/2`.
+  describe "readdir: a streamed listing names a mountpoint child once" do
+    property "a stream-listing backend lists the names a list-listing one does, each once" do
+      # Few names, so that a backend entry and a mountpoint often share one.
+      some = fn min, max ->
+        ~w(a b c d e f)
+        |> member_of()
+        |> list_of(min_length: min, max_length: max)
+        |> map(&Enum.uniq/1)
+      end
+
+      check all backend_names <- some.(0, 6),
+                inner_mounts <- some.(1, 4),
+                outer_mounts <- some.(0, 3),
+                deep <- boolean(),
+                max_runs: 200 do
+        mem = VFS.Memory.new(Map.new(backend_names, &{"/d/#{&1}", &1}))
+        listing = Stream.map(backend_names, & &1)
+        streamed = VFS.Test.Scripted.new(mem, readdir: %{"/d" => {:names, listing}})
+
+        # A mountpoint child is a mount at the name, or one further below it.
+        below = if deep, do: "/deep", else: ""
+
+        table = fn backend ->
+          inner =
+            Enum.reduce(inner_mounts, VFS.mount(VFS.new(), "/", backend), fn name, fs ->
+              VFS.mount(fs, "/d/#{name}#{below}", VFS.Memory.new())
+            end)
+
+          # The inner table's own streamed answer is merged again by
+          # the table it is mounted in.
+          Enum.reduce(outer_mounts, VFS.mount(VFS.new(), "/o", inner), fn name, fs ->
+            VFS.mount(fs, "/o/d/#{name}", VFS.Memory.new())
+          end)
+        end
+
+        for {fs, dir} <- [
+              {table.(streamed), "/o/d"},
+              {VFS.mount(table.(streamed), "/n", table.(streamed)), "/n/o/d"}
+            ] do
+          assert {:ok, got, _} = VFS.readdir(fs, dir)
+          refute is_list(got), "the listing of a stream backend was materialized"
+          got = Enum.take(got, 100)
+
+          assert got == Enum.uniq(got), """
+          readdir(#{inspect(dir)}) over a stream-listing backend returned duplicates: #{inspect(got)}
+          backend names: #{inspect(backend_names)}
+          mounts below the directory: #{inspect(inner_mounts)} (inner), #{inspect(outer_mounts)} (outer)
+          """
+
+          assert {:ok, expected, _} = VFS.readdir(table.(mem), "/o/d")
+          assert Enum.sort(got) == expected
+        end
+      end
+    end
+
+    property "an endless listing with mountpoints among its names answers under Stream.take/2" do
+      check all mounted <- uniq_list_of(integer(0..30), min_length: 1, max_length: 5),
+                n <- integer(1..40),
+                max_runs: 50 do
+        fs =
+          Enum.reduce(mounted, VFS.mount(VFS.new(), "/", VFS.Test.LazyDir.new()), fn i, fs ->
+            VFS.mount(fs, "/integers/#{i}", VFS.Memory.new())
+          end)
+
+        task =
+          Task.async(fn ->
+            {:ok, names, _} = VFS.readdir(fs, "/integers")
+            Enum.take(names, n)
+          end)
+
+        result = Task.yield(task, 2_000) || Task.shutdown(task, :brutal_kill)
+
+        assert {:ok, got} = result,
+               "readdir of an endless listing did not answer: #{inspect(result)}"
+
+        assert length(got) == n
+        assert got == Enum.uniq(got), "the first #{n} names repeat one: #{inspect(got)}"
+
+        # The mountpoint names lead; the backend's follow in its order.
+        lead = mounted |> Enum.map(&Integer.to_string/1) |> Enum.sort()
+        rest = Stream.iterate(0, &(&1 + 1)) |> Stream.reject(&(&1 in mounted))
+        assert got == Enum.take(Stream.concat(lead, Stream.map(rest, &Integer.to_string/1)), n)
+      end
+    end
+
+    # Only mountpoint names are filtered. Deduping the whole listing
+    # would have to remember every name of a stream that may not end.
+    test "names the backend's own stream repeats pass through" do
+      listing = Stream.map(["x", "y", "y"], & &1)
+      streamed = VFS.Test.Scripted.new(VFS.Memory.new(), readdir: %{"/d" => {:names, listing}})
+
+      fs = VFS.new() |> VFS.mount("/", streamed) |> VFS.mount("/d/x", VFS.Memory.new())
+
+      assert {:ok, names, _} = VFS.readdir(fs, "/d")
+      assert Enum.to_list(names) == ["x", "y", "y"]
+    end
+
+    test "a default walk over a wrapper of such a table yields the mounted file once" do
+      mem = VFS.Memory.new(%{"/d/x" => "covered", "/d/y" => "y"})
+      listing = Stream.map(["x", "y"], & &1)
+      streamed = VFS.Test.Scripted.new(mem, readdir: %{"/d" => {:names, listing}})
+
+      table =
+        VFS.new()
+        |> VFS.mount("/", streamed)
+        |> VFS.mount("/d/x", VFS.Memory.new(%{"/f" => "mounted"}))
+
+      assert {:ok, names, _} = VFS.readdir(table, "/d")
+      assert Enum.to_list(names) == ["x", "y"]
+
+      paths =
+        VFS.Test.PassThrough.new(table)
+        |> VFS.Default.walk("/", [])
+        |> Enum.map(&elem(&1, 0))
+
+      assert Enum.sort(paths) == ["/d/x/f", "/d/y"]
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
   # CONTRACT: mkdir is :eexist on any existing path; parents: true is
   # a success no-op over existing directories (mkdir -p semantics)
   # ─────────────────────────────────────────────────────────────────────
@@ -1826,6 +2000,80 @@ defmodule VFS.ContractsTest do
       rewritten = VFS.Error.put_path(err, "/repo/x")
       assert rewritten.path == "/repo/x"
       assert Exception.message(rewritten) == "disk on fire"
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: at any nesting depth, the message names no path but :path
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # A mount table mounted inside another has its errors' `:path`
+  # rewritten once per level, and `VFS.Error.put_path/2` regenerates
+  # only a default message. So a message the mount table writes itself
+  # must not embed the path: `:path` "/in/x" under a message that says
+  # "at /x" names a path that is not in the caller's namespace. A
+  # message may name no path at all; the path is in `:path`.
+  #
+  # The bug this pins: `rm(fs, "/in/x", recursive: true)` over a mount
+  # below `/x` of the inner table returned `:exdev` with `:path`
+  # "/in/x" and a message that began ":exdev at /x: ".
+  describe "nested mount tables: any path in an error's message is its :path" do
+    # Every failing op below is written against the innermost table,
+    # which has a file `/f`, a synthetic directory `/x` and a mount at
+    # `/x/y`.
+    defp nested_failures do
+      [
+        {:exdev, ["/x"], &VFS.rm(&1, &2 <> "/x", recursive: true)},
+        {:eisdir, ["/x"], &VFS.rm(&1, &2 <> "/x")},
+        {:eisdir, ["/x"], &VFS.write_file(&1, &2 <> "/x", "v")},
+        {:eexist, ["/x"], &VFS.mkdir(&1, &2 <> "/x")},
+        {:enoent, ["/nope"], &VFS.read_file(&1, &2 <> "/nope")},
+        {:enotdir, ["/f"], &VFS.readdir(&1, &2 <> "/f")},
+        {:exdev, ["/x/y/g"], &VFS.rename(&1, &2 <> "/f", &2 <> "/x/y/g")},
+        # The bound is met at the first file the walk reaches.
+        {:einval, ["/f", "/x/y/k"], fn fs, _prefix -> VFS.contents(fs, max_files: 0) end}
+      ]
+    end
+
+    defp nested_table(mountpoints) do
+      inner =
+        VFS.new()
+        |> VFS.mount("/", VFS.Memory.new(%{"/f" => "v"}))
+        |> VFS.mount("/x/y", VFS.Memory.new(%{"/k" => "v"}))
+
+      Enum.reduce(mountpoints, inner, &VFS.mount(VFS.new(), &1, &2))
+    end
+
+    # The mountpoints are over [a-z/] and the fixed text of every
+    # message has no "/", so a "/" in a message starts a path.
+    defp paths_in(message), do: ~r{/[a-z/]*} |> Regex.scan(message) |> List.flatten()
+
+    property "for any depth and any failing op, the message names no path other than :path" do
+      check all mountpoints <- list_of(member_of(["/in", "/a/b", "/x", "/x/y"]), max_length: 4),
+                {kind, subs, op} <- member_of(nested_failures()) do
+        fs = nested_table(mountpoints)
+        prefix = mountpoints |> Enum.reverse() |> Enum.join()
+
+        assert {:error, %VFS.Error{kind: ^kind, path: path} = err} = op.(fs, prefix)
+        assert path in Enum.map(subs, &(prefix <> &1))
+        assert Enum.uniq(paths_in(Exception.message(err))) -- [path] == []
+      end
+    end
+
+    test "the reported shape: :exdev from rm reads the same through any nesting" do
+      message =
+        ":exdev: a mount sits below this path; rm will not cross a mount boundary. " <>
+          "Remove each mount's contents separately."
+
+      assert {:error, %VFS.Error{kind: :exdev, path: "/x", mount: "/"} = err} =
+               VFS.rm(nested_table([]), "/x", recursive: true)
+
+      assert Exception.message(err) == message
+
+      assert {:error, %VFS.Error{kind: :exdev, path: "/in/x", mount: "/in"} = err} =
+               VFS.rm(nested_table(["/in"]), "/in/x", recursive: true)
+
+      assert Exception.message(err) == message
     end
   end
 
