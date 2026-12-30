@@ -859,6 +859,51 @@ defmodule VFS.ContractsTest do
     end
   end
 
+  # rename/3 is a write then a remove, and an error returns no impl: the
+  # one the write returned is discarded. A backend with its files outside
+  # its struct and a listing inside it is then out of step with its own
+  # store: the store has the file at both paths, and the value the caller
+  # still holds does not know the target exists. Stated under "Atomicity"
+  # on `rename/3`. Closing it means returning an impl with an error, a
+  # new return shape for every caller. See issue #28.
+  describe "known limitation: after a rename whose remove fails, the held value can deny a file its store has" do
+    setup do
+      store = start_supervised!({Agent, fn -> %{"/a" => "A"} end})
+      %{store: store, held: VFS.Test.RemoteStore.new(store)}
+    end
+
+    @tag :known_limitation
+    test "the store has both paths; the value passed in does not see the target", ctx do
+      %{store: store, held: held} = ctx
+
+      assert {:error, %VFS.Error{kind: :eio, path: "/a"}} = VFS.rename(held, "/a", "/dir/b")
+      assert Agent.get(store, & &1) == %{"/a" => "A", "/dir/b" => "A"}
+
+      assert {false, _} = VFS.exists?(held, "/dir/b")
+      assert {:error, %VFS.Error{kind: :enoent}} = VFS.stat(held, "/dir/b")
+      assert {:error, %VFS.Error{kind: :enoent}} = VFS.read_file(held, "/dir/b")
+      assert {:ok, ["a"], _} = VFS.readdir(held, "/")
+      assert ["/a"] == held |> VFS.walk("/") |> Enum.map(&elem(&1, 0))
+      assert {:ok, %{"/a" => "A"}, _} = VFS.contents(held)
+
+      # What the docs tell the caller to do: build the value again.
+      rebuilt = VFS.Test.RemoteStore.new(store)
+      assert {:ok, %{"/a" => "A", "/dir/b" => "A"}, _} = VFS.contents(rebuilt)
+    end
+
+    @tag :known_limitation
+    test "the same through a mount table, which holds the backend value", ctx do
+      fs = VFS.new() |> VFS.mount("/m", ctx.held)
+
+      assert {:error, %VFS.Error{kind: :eio, path: "/m/a", mount: "/m"}} =
+               VFS.rename(fs, "/m/a", "/m/b")
+
+      assert Agent.get(ctx.store, & &1) == %{"/a" => "A", "/b" => "A"}
+      assert {false, _} = VFS.exists?(fs, "/m/b")
+      assert {:ok, ["a"], _} = VFS.readdir(fs, "/m")
+    end
+  end
+
   # ─────────────────────────────────────────────────────────────────────
   # CONTRACT: capabilities_at/2 answers for the mount that owns the path
   # ─────────────────────────────────────────────────────────────────────
