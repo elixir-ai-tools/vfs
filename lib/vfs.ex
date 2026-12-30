@@ -755,12 +755,13 @@ defmodule VFS do
 
   A `%VFS{}` mount table materializes each mount in turn, passing `opts`
   to every one unchanged, and stops at the first that fails. That error
-  comes back with `:mount` set and, when the backend named a `:path`,
-  the path in the caller's view: the backend's path, normalized, with
-  the mountpoint joined on, so it is always under that mountpoint. It
-  is the path that failed inside that mount; when mounts overlap,
-  another mount may be the one that answers a lookup of it. An error
-  that names no path keeps `path: nil`.
+  comes back with `:mount` set. When the backend's `:path` is an
+  absolute path, it is rewritten into the caller's view: the backend's
+  path, normalized, with the mountpoint joined on, so it is always
+  under that mountpoint. It is the path that failed inside that mount;
+  when mounts overlap, another mount may be the one that answers a
+  lookup of it. Any other `:path` (`nil`, or not an absolute binary)
+  comes back as the backend reported it, with `:mount` set.
 
   ## Examples
 
@@ -1020,7 +1021,9 @@ defmodule VFS do
 
   A mount table passes the option to the walk of every mount, nested
   tables included, puts each error's `:path` in the caller's view and
-  sets its `:mount`. An error at a path another mount covers is dropped
+  sets its `:mount`. An error element whose path is not an absolute
+  binary is yielded as reported, with only `:mount` set. An error at a
+  path another mount covers is dropped
   along with the entries that mount hides. Without the option the walk
   through a table is what it was: same elements, same order, same calls
   to the backends.

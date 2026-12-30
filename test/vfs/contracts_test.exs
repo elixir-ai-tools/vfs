@@ -751,6 +751,24 @@ defmodule VFS.ContractsTest do
   #
   # `VFS.materialize/2` says a table passes `opts` to each mount
   # unchanged. The test backend reports the options it was handed.
+  # `VFS.materialize/2` says a table "stops at the first that fails".
+  # Mounts are materialized longest mountpoint first, so the failing one
+  # here runs before the other; the other must never be called.
+  describe "materialize: a mount table stops at the first mount that fails" do
+    test "a mount after the failing one is not materialized" do
+      fs =
+        VFS.new()
+        |> VFS.mount("/z", VFS.Test.MaterializeFails.new(error: nil))
+        |> VFS.mount("/fails/first", VFS.Test.MaterializeFails.new())
+
+      assert [{"/fails/first", _}, {"/z", _}] = fs.mounts
+
+      assert {:error, %VFS.Error{kind: :eio, mount: "/fails/first"}} = VFS.materialize(fs)
+      assert_received {:materialize, _}
+      refute_received {:materialize, _}
+    end
+  end
+
   describe "materialize: a mount table passes opts to every mount unchanged" do
     property "each mount, at every nesting depth, receives the caller's opts" do
       check all chain <- mountpoint_chain_gen(),
