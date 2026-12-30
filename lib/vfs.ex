@@ -907,8 +907,28 @@ defmodule VFS do
   ## Options
 
     * `:max_depth` — `:infinity` (default) or a non-negative integer.
-    * `:include_dirs` — also emit directories (default `false`).
-    * `:strict` — report what cannot be listed (default `false`).
+    * `:include_dirs` — also emit directories (default `false`). A
+      boolean.
+    * `:strict` — report what cannot be listed (default `false`). A
+      boolean.
+
+  The options are checked when `walk/3` is called, before anything is
+  walked. It raises `ArgumentError` if they are not a keyword list, if
+  a key is not one of the three above (a misspelled `:strict` would
+  otherwise be a lenient walk), or if a value is not what its option
+  takes (`strict: nil`, `strict: 1`, `max_depth: 1.0`). The message
+  names `VFS.walk/3` and the option, and gives the shape of a bad value,
+  not the value. A walk has no error tuple to return, which is why this
+  raises where `contents/2` and `diff/3` answer `:einval`.
+
+  If a key is given twice, every pair is checked and the first one
+  counts, as for any keyword option (`contents/2` and `diff/3` reject a
+  repeated key).
+
+  This is the check of the `VFS.walk/3` helper. A direct call to
+  `VFS.Mountable.walk/3` or `VFS.Default.walk/3` does not check: there
+  an unknown key is ignored, `:strict` is read by truthiness, and a bad
+  `:max_depth` raises during enumeration.
 
   ## What cannot be listed
 
@@ -921,9 +941,7 @@ defmodule VFS do
   of those, where the skipped entries would have been, and carries on.
   Nothing is raised, so a consumer that wants all or nothing stops at
   the first error, and one that wants a best-effort listing plus the
-  list of holes collects them. Any value other than `false` and `nil`
-  is strict; if `:strict` is given twice the first one counts, as for
-  any keyword option (`contents/2` and `diff/3` reject a repeated key).
+  list of holes collects them.
 
   The error is the one the backend's `stat/2` or `readdir/2` returned
   for that path: same `:kind`, `:path` in the caller's view (the path
@@ -1004,7 +1022,9 @@ defmodule VFS do
 
   `[:vfs, :walk, :start | :stop]`. `:stop` is emitted when enumeration
   ends and measures `%{duration, entries}`; `entries` counts the
-  `{path, stat}` elements, not the errors of a strict walk.
+  `{path, stat}` elements, not the errors of a strict walk. A call that
+  raises for its options emits nothing, like `append_file/3` for
+  content that is not a binary: the check comes before the span.
 
   ## Examples
 
@@ -1020,14 +1040,64 @@ defmodule VFS do
       {:enoent, "/nope", "/"}
       iex> fs |> VFS.walk("/nope") |> Enum.to_list()
       []
+
+  A misspelled option is an error, not a lenient walk:
+
+      iex> VFS.walk(VFS.Memory.new(), "/", stric: true)
+      ** (ArgumentError) VFS.walk/3 does not take the option :stric; its options are :max_depth, :include_dirs and :strict
   """
   @spec walk(Mountable.t(), String.t(), keyword) ::
           Enumerable.t({String.t(), VFS.Stat.t()} | {:error, Error.t()})
   def walk(impl, root, opts \\ []) do
+    # Checked here, before the span and before any backend is called: an
+    # option nobody reads is a walk the caller did not ask for (a
+    # misspelled `:strict` is a lenient walk), and a bad `:max_depth`
+    # would otherwise raise in the middle of the enumeration.
+    :ok = check_walk_opts!(opts)
     meta = %{root: root, impl: impl_module(impl), opts: opts}
     inner = Mountable.walk(impl, root, opts)
     instrument_terminal(inner, [:vfs, :walk], meta, :entries)
   end
+
+  @walk_flags [:include_dirs, :strict]
+
+  # The messages give the shape of a bad value and never the value:
+  # options come from tool calls and config, and may hold anything.
+  defp check_walk_opts!(opts) do
+    if Keyword.keyword?(opts) do
+      Enum.each(opts, &check_walk_opt!/1)
+    else
+      raise ArgumentError,
+            "VFS.walk/3 expects a keyword list of options as its third argument, " <>
+              "got: #{describe_walk_opts(opts)}"
+    end
+  end
+
+  defp check_walk_opt!({:max_depth, :infinity}), do: :ok
+  defp check_walk_opt!({:max_depth, depth}) when is_integer(depth) and depth >= 0, do: :ok
+  defp check_walk_opt!({flag, value}) when flag in @walk_flags and is_boolean(value), do: :ok
+
+  defp check_walk_opt!({:max_depth, value}) do
+    raise ArgumentError,
+          "VFS.walk/3 option :max_depth expects :infinity or a non-negative integer, " <>
+            "got: #{__describe__(value, :contents)}"
+  end
+
+  defp check_walk_opt!({flag, value}) when flag in @walk_flags do
+    raise ArgumentError,
+          "VFS.walk/3 option #{inspect(flag)} expects a boolean, " <>
+            "got: #{__describe__(value, :contents)}"
+  end
+
+  defp check_walk_opt!({key, _value}) do
+    raise ArgumentError,
+          "VFS.walk/3 does not take the option #{__show__(key)}; " <>
+            "its options are :max_depth, :include_dirs and :strict"
+  end
+
+  # `__describe__/2` reads a list as a seed of `{path, contents}` pairs.
+  defp describe_walk_opts(opts) when is_list(opts), do: "a list that is not a keyword list"
+  defp describe_walk_opts(opts), do: __describe__(opts, :contents)
 
   @doc """
   Read the regular files a walk yields into a map of absolute path to
