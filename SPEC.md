@@ -247,7 +247,7 @@ defprotocol VFS.Mountable do
 
   # ── eager prefetch lever for lazy backends ──
 
-  # No-op for Memory; e.g. Exgit.Repository.materialize/2 for an Exgit-backed
+  # No I/O for Memory; e.g. Exgit.Repository.materialize/2 for an Exgit-backed
   # mount. Useful when callers know they're about to do a full-tree scan and
   # want to pay the network cost up front rather than per-blob during
   # enumeration.
@@ -511,7 +511,7 @@ A lazy partial-clone exgit repo will, during a full-tree `walk + stream_read`, f
 results = MyApp.MapReduce.run(fs, "/", map_fn, reduce_fn, acc)
 ```
 
-`VFS.Memory`'s `materialize/2` impl is a no-op. An overlay's `materialize/2` recurses into both layers. The mount-table `materialize/2` fans out. Uniform call; only lazy backends actually do network work.
+`VFS.Memory`'s `materialize/2` impl does no I/O: it returns the struct as it is, or with its directory index built if it had none (a struct written by hand or saved by 0.1.0). An overlay's `materialize/2` recurses into both layers. The mount-table `materialize/2` fans out. Uniform call; only lazy backends actually do network work.
 
 ### The cache-eviction caveat
 

@@ -195,9 +195,11 @@ defprotocol VFS.Mountable do
   # ── eager prefetch lever for lazy backends ──
 
   @doc """
-  Pre-warm any internal cache. No-op for non-lazy backends. Lazy backends
-  (e.g. partial-clone exgit repos) use this to avoid per-blob round-trips
-  during a subsequent bulk traversal.
+  Pre-warm any internal cache. Lazy backends (e.g. partial-clone exgit
+  repos) use this to avoid per-blob round-trips during a subsequent bulk
+  traversal. A non-lazy backend does no I/O and usually returns the impl
+  unchanged; `VFS.Memory` builds its directory index if the struct has
+  none (see "Structs without an index" in `VFS.Memory`).
   """
   @spec materialize(t, keyword) :: {:ok, t} | {:error, VFS.Error.t()}
   def materialize(impl, opts)

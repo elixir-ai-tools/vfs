@@ -502,8 +502,9 @@ defmodule VFS.ContractsTest do
   # CONTRACT: materialize is idempotent
   # ─────────────────────────────────────────────────────────────────────
   #
-  # `VFS.materialize/2` claims to "pre-warm any internal cache. No-op
-  # for non-lazy backends." Two calls must produce equivalent state —
+  # `VFS.Mountable.materialize/2` claims to "pre-warm any internal
+  # cache", and that a non-lazy backend does no I/O (`VFS.Memory` only
+  # builds a missing directory index). Two calls must produce equivalent state —
   # neither tighter nor looser than one. Any consumer that calls
   # materialize twice (e.g. in retry logic, or as a defensive measure)
   # gets the same result.
@@ -2606,6 +2607,108 @@ defmodule VFS.ContractsTest do
       assert {false, _} = VFS.Mountable.exists?(mem, "/keep/gone")
       assert {:ok, [], _} = VFS.Mountable.readdir(mem, "/keep")
       assert {:ok, ["keep"], _} = VFS.Mountable.readdir(mem, "/")
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: materialize/2 indexes a VFS.Memory that has no index
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # A failing op returns an error tuple, which carries no struct, so the
+  # index it built on an unindexed struct is lost and the next failing op
+  # builds it again. `materialize/2` is the op a caller reaches for to
+  # warm state, so it is the one call that turns a hand-built or
+  # 0.1.0-saved struct into what `new/1` would have given. See issue #28.
+  describe "VFS.Memory: materialize/2 indexes a struct that has no index" do
+    property "materialize of a hand-built or 0.1.0 struct = new/1 for the same files" do
+      check all seed <- index_seed(),
+                dirs <- list_of(member_of(@index_paths), max_length: 4),
+                max_runs: 100 do
+        built =
+          Enum.reduce(dirs, VFS.Memory.new(seed), fn dir, mem ->
+            case VFS.Mountable.mkdir(mem, dir, parents: true) do
+              {:ok, mem} -> mem
+              {:error, %VFS.Error{}} -> mem
+            end
+          end)
+
+        by_hand = %VFS.Memory{tree: built.tree, dirs: built.dirs, mtimes: built.mtimes}
+        from_0_1_0 = Map.delete(built, :children)
+        refute is_map_key(from_0_1_0, :children)
+
+        for unindexed <- [by_hand, from_0_1_0] do
+          assert {:ok, warmed} = VFS.materialize(unindexed)
+          assert warmed == built
+          assert warmed.children == scan_index(built)
+
+          for path <- ["/" | @index_paths] do
+            assert observe(warmed, path) == observe(built, path)
+            assert read(warmed, path) == read(built, path)
+            assert walked(warmed, path) == walked(built, path)
+          end
+
+          # An error tuple carries no struct, so a failing op can only be
+          # cheap if the struct it was given already has its index.
+          assert {:error, %VFS.Error{kind: :enoent}} = VFS.read_file(warmed, "/missing/file")
+          assert {:error, %VFS.Error{kind: :enoent}} = VFS.rm(warmed, "/missing/file")
+          assert is_map(warmed.children)
+
+          assert {:ok, ^warmed} = VFS.materialize(warmed)
+
+          # The mount table threads the returned impl back into its slot.
+          assert {:ok, table} = VFS.materialize(VFS.mount(VFS.new(), "/m", unindexed))
+          assert table == VFS.mount(VFS.new(), "/m", built)
+
+          # Also a table inside a table, and a root mount with a sibling.
+          nested = &VFS.mount(VFS.new(), "/outer", VFS.mount(VFS.new(), "/m", &1))
+          assert {:ok, table} = VFS.materialize(nested.(unindexed))
+          assert table == nested.(built)
+
+          rooted = &(VFS.new() |> VFS.mount("/", &1) |> VFS.mount("/sibling", &1))
+          assert {:ok, table} = VFS.materialize(rooted.(unindexed))
+          assert table == rooted.(built)
+        end
+      end
+    end
+
+    # Only the index is built: a struct given without `mtimes` keeps none.
+    test "materialize changes nothing but the index" do
+      built = VFS.Memory.new(%{"/a/b" => "x"})
+      assert {:ok, warmed} = VFS.materialize(%VFS.Memory{tree: built.tree})
+      assert warmed == %{built | mtimes: %{}}
+    end
+
+    # `VFS.Memory` documents that an index that is present is trusted.
+    test "materialize returns a struct with a present but wrong index as it is" do
+      built = VFS.Memory.new(%{"/a/b" => "x"})
+      wrong = %{built | children: %{}}
+      assert {:ok, ^wrong} = VFS.materialize(wrong)
+    end
+
+    # Reductions, not wall-clock (see `reductions/1`). Rebuilding the
+    # index of an already indexed struct would cost 8x here.
+    test "materialize of an indexed struct costs the same however many files exist" do
+      small_mem = VFS.Memory.new(file_seed(1_000))
+      large_mem = VFS.Memory.new(file_seed(8_000))
+      warm = fn mem -> reductions(fn -> {:ok, ^mem} = VFS.Mountable.materialize(mem, []) end) end
+
+      assert warm.(large_mem) < warm.(small_mem) * 2
+    end
+
+    # The cost this contract removes: without an index every failing op
+    # rebuilds it, with one a failing op is a map lookup.
+    test "after materialize a failing op on a hand-built struct does not pay for the files" do
+      built = VFS.Memory.new(file_seed(2_000))
+      by_hand = %VFS.Memory{tree: built.tree, mtimes: built.mtimes}
+      {:ok, warmed} = VFS.materialize(by_hand)
+
+      miss = fn mem ->
+        reductions(fn ->
+          {:error, %VFS.Error{kind: :enoent}} = VFS.Mountable.stat(mem, "/nope/missing")
+        end)
+      end
+
+      assert miss.(warmed) < miss.(built) * 2
     end
   end
 
@@ -5380,6 +5483,13 @@ defmodule VFS.ContractsTest do
       end
 
     {exists?, stat, names}
+  end
+
+  defp read(mem, path) do
+    case VFS.read_file(mem, path) do
+      {:ok, content, _} -> {:ok, content}
+      {:error, %VFS.Error{kind: kind}} -> {:error, kind}
+    end
   end
 
   defp hostile_key do
