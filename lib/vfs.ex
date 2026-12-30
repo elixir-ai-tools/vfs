@@ -2192,12 +2192,14 @@ defimpl VFS.Mountable, for: VFS do
   defp rm_synthetic_error(p, mp, recursive?) when recursive? in [false, nil],
     do: Error.new(:eisdir, path: p, mount: mp)
 
+  # The message names no path: `:path` is rewritten when this table is
+  # itself mounted in another, and a custom message is not.
   defp rm_synthetic_error(p, mp, _truthy) do
     Error.new(:exdev,
       path: p,
       mount: mp,
       message:
-        ":exdev at #{p}: a mount sits below this path; rm will not cross a mount boundary. " <>
+        ":exdev: a mount sits below this path; rm will not cross a mount boundary. " <>
           "Remove each mount's contents separately."
     )
   end
