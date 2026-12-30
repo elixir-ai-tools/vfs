@@ -86,7 +86,7 @@ Don't grow this struct. Backend-specific metadata (blob SHA, S3 ETag, etc.) is e
 
 Bounded backends (Memory, future SQLite-backed, etc.) should return a list of names — the simplest Enumerable, supports `length/1` and `Enum.sort/1` natively. Unbounded or paginated backends (S3 with millions of keys, a virtual `/integers/N` namespace, a database cursor) should return a `Stream`. Consumers must treat the result as Enumerable: use `Enum.to_list/1` only when you know it's bounded; use `Stream.take/2` when you don't.
 
-The mount-table dispatcher detects list-vs-stream and merges synthetic mountpoint children appropriately — sorted+deduped for bounded; for unbounded, the synthetic names first, then the backend stream minus those names (lazy, and each name once).
+The mount-table dispatcher detects list-vs-stream and merges synthetic mountpoint children appropriately — sorted+deduped for bounded; for unbounded, the synthetic names first, then the backend stream minus those names (lazy; a mountpoint name is never repeated, while a backend stream's own repeats of other names pass through).
 
 This is the design that lets vfs front a real S3 or git backend with realistically-sized listings without exploding memory. See `test/support/lazy_dir.ex` for a worked example.
 

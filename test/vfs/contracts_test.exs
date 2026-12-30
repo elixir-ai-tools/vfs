@@ -1780,6 +1780,18 @@ defmodule VFS.ContractsTest do
       end
     end
 
+    # Only mountpoint names are filtered. Deduping the whole listing
+    # would have to remember every name of a stream that may not end.
+    test "names the backend's own stream repeats pass through" do
+      listing = Stream.map(["x", "y", "y"], & &1)
+      streamed = VFS.Test.Scripted.new(VFS.Memory.new(), readdir: %{"/d" => {:names, listing}})
+
+      fs = VFS.new() |> VFS.mount("/", streamed) |> VFS.mount("/d/x", VFS.Memory.new())
+
+      assert {:ok, names, _} = VFS.readdir(fs, "/d")
+      assert Enum.to_list(names) == ["x", "y", "y"]
+    end
+
     test "a default walk over a wrapper of such a table yields the mounted file once" do
       mem = VFS.Memory.new(%{"/d/x" => "covered", "/d/y" => "y"})
       listing = Stream.map(["x", "y"], & &1)
