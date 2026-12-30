@@ -427,6 +427,144 @@ defmodule VFS.ContractsTest do
   end
 
   # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: write_file/4 content — a binary, or ArgumentError
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # Issue #18: content that is not a binary used to fail the function
+  # head, and a FunctionClauseError's stack trace carries the arguments
+  # of the call: a host that logs exceptions logged the whole file body.
+  describe "adversarial inputs: write_file/4 content" do
+    @write_file_prefix "VFS.write_file/4 expects a binary as its third argument " <>
+                         "(the content to write), got: "
+
+    property "any content that is not a binary raises ArgumentError that describes it by shape" do
+      seed = %{"/a" => "x", "/d/e" => "y"}
+
+      backends = [
+        VFS.Memory.new(seed),
+        VFS.Test.AppService.new(seed),
+        VFS.Test.LazyFake.new(seed),
+        VFS.new() |> VFS.mount("/", VFS.Memory.new(seed)),
+        VFS.new()
+      ]
+
+      content =
+        one_of([
+          member_of([nil, :atom, 1, 1.5, ~c"chars", ["io", "data"], [<<1>> | "tail"]]),
+          non_binary_term(),
+          non_plain_map_term(),
+          term()
+        ])
+        |> filter(&(not is_binary(&1)))
+
+      # A bad path does not change the answer: the content is checked first.
+      path = one_of([member_of(["/a", "/d", "/new", "relative", ""]), term()])
+
+      check all content <- content,
+                path <- path,
+                fs <- member_of(backends),
+                opts <- member_of([:default, []]),
+                max_runs: 400 do
+        error =
+          assert_raise ArgumentError, fn ->
+            case opts do
+              :default -> VFS.write_file(fs, path, content)
+              opts -> VFS.write_file(fs, path, content, opts)
+            end
+          end
+
+        assert @write_file_prefix <> shape = error.message
+        assert byte_size(shape) < 200
+
+        # nil and booleans are printed as they are: they hold no data.
+        if not (is_nil(content) or is_boolean(content)) do
+          refute shape =~ inspect(content)
+        end
+      end
+    end
+
+    # The property above only notices the whole term echoed. Here the
+    # content carries a marker somewhere inside it (a string, an atom or
+    # a charlist; as a list element, a tuple element, a map key or a map
+    # value), and the message must not contain the marker.
+    #
+    # No generated map has a `:__struct__` key. `__describe__/2` takes a
+    # map with an atom under `:__struct__` for a struct and prints that
+    # atom as the module name, so `%{__struct__: marker_atom}` would
+    # show the marker. That is issue #38, shared with `append_file/3`
+    # and `VFS.Memory.new/1`, and is not changed here. The keys below
+    # are only ever the marker itself or a container, never `:__struct__`.
+    property "a marker anywhere inside the content never reaches the message" do
+      marker = "sk-live-MARKER"
+
+      leaf =
+        member_of([marker, String.to_atom(marker), String.to_charlist(marker), "pad", 7, nil])
+
+      nested =
+        tree(leaf, fn inner ->
+          one_of([
+            list_of(inner, max_length: 3),
+            map({inner, inner}, fn {a, b} -> {a, b} end),
+            map({inner, inner, inner}, fn {a, b, c} -> {a, b, c} end),
+            map_of(inner, inner, max_length: 3)
+          ])
+        end)
+
+      content =
+        one_of([
+          constant(String.to_atom(marker)),
+          constant(String.to_charlist(marker)),
+          map(nested, &[marker, &1]),
+          map(nested, &[&1 | marker]),
+          map(nested, &{&1, marker}),
+          map(nested, &%{marker => &1}),
+          map(nested, &%{&1 => marker}),
+          map(nested, &%{String.to_atom(marker) => &1}),
+          map(nested, &%{"key" => String.to_atom(marker), "more" => &1})
+        ])
+
+      check all content <- content, max_runs: 400 do
+        error =
+          assert_raise ArgumentError, fn -> VFS.write_file(VFS.Memory.new(), "/a", content) end
+
+        assert @write_file_prefix <> _shape = error.message
+        refute error.message =~ marker
+        refute String.downcase(error.message) =~ "sk-live"
+      end
+    end
+
+    test "the error never echoes the content" do
+      for secret <- [:"sk-live-atom", ["sk-live-list"], %{"sk-live-key" => "sk-live-value"}, 4242] do
+        error =
+          assert_raise ArgumentError, fn -> VFS.write_file(VFS.Memory.new(), "/a", secret) end
+
+        refute error.message =~ "sk-live"
+        refute error.message =~ "4242"
+      end
+    end
+
+    test "no telemetry span is opened" do
+      ref = make_ref()
+      test_pid = self()
+
+      :telemetry.attach_many(
+        {__MODULE__, ref},
+        [[:vfs, :write_file, :start], [:vfs, :write_file, :exception]],
+        fn event, _measurements, _meta, _config -> send(test_pid, {ref, event}) end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach({__MODULE__, ref}) end)
+
+      for content <- [["io", "data"], ~c"chars", nil] do
+        assert_raise ArgumentError, fn -> VFS.write_file(VFS.Memory.new(), "/a", content) end
+      end
+
+      refute_received {^ref, _event}
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
   # CONTRACT: rm / read agree
   # ─────────────────────────────────────────────────────────────────────
   describe "rm + read agreement" do
@@ -448,8 +586,9 @@ defmodule VFS.ContractsTest do
   # CONTRACT: materialize is idempotent
   # ─────────────────────────────────────────────────────────────────────
   #
-  # `VFS.materialize/2` claims to "pre-warm any internal cache. No-op
-  # for non-lazy backends." Two calls must produce equivalent state —
+  # `VFS.Mountable.materialize/2` claims to "pre-warm any internal
+  # cache", and that a non-lazy backend does no I/O (`VFS.Memory` only
+  # builds a missing directory index). Two calls must produce equivalent state —
   # neither tighter nor looser than one. Any consumer that calls
   # materialize twice (e.g. in retry logic, or as a defensive measure)
   # gets the same result.
@@ -877,6 +1016,51 @@ defmodule VFS.ContractsTest do
       assert {:ok, gone} = VFS.rename(fs, "/Log", "/log")
       assert {false, _} = VFS.exists?(gone, "/log")
       assert {false, _} = VFS.exists?(gone, "/Log")
+    end
+  end
+
+  # rename/3 is a write then a remove, and an error returns no impl: the
+  # one the write returned is discarded. A backend with its files outside
+  # its struct and a listing inside it is then out of step with its own
+  # store: the store has the file at both paths, and the value the caller
+  # still holds does not know the target exists. Stated under "Atomicity"
+  # on `rename/3`. Closing it means returning an impl with an error, a
+  # new return shape for every caller. See issue #28.
+  describe "known limitation: after a rename whose remove fails, the held value can deny a file its store has" do
+    setup do
+      store = start_supervised!({Agent, fn -> %{"/a" => "A"} end})
+      %{store: store, held: VFS.Test.RemoteStore.new(store)}
+    end
+
+    @tag :known_limitation
+    test "the store has both paths; the value passed in does not see the target", ctx do
+      %{store: store, held: held} = ctx
+
+      assert {:error, %VFS.Error{kind: :eio, path: "/a"}} = VFS.rename(held, "/a", "/dir/b")
+      assert Agent.get(store, & &1) == %{"/a" => "A", "/dir/b" => "A"}
+
+      assert {false, _} = VFS.exists?(held, "/dir/b")
+      assert {:error, %VFS.Error{kind: :enoent}} = VFS.stat(held, "/dir/b")
+      assert {:error, %VFS.Error{kind: :enoent}} = VFS.read_file(held, "/dir/b")
+      assert {:ok, ["a"], _} = VFS.readdir(held, "/")
+      assert ["/a"] == held |> VFS.walk("/") |> Enum.map(&elem(&1, 0))
+      assert {:ok, %{"/a" => "A"}, _} = VFS.contents(held)
+
+      # What the docs tell the caller to do: build the value again.
+      rebuilt = VFS.Test.RemoteStore.new(store)
+      assert {:ok, %{"/a" => "A", "/dir/b" => "A"}, _} = VFS.contents(rebuilt)
+    end
+
+    @tag :known_limitation
+    test "the same through a mount table, which holds the backend value", ctx do
+      fs = VFS.new() |> VFS.mount("/m", ctx.held)
+
+      assert {:error, %VFS.Error{kind: :eio, path: "/m/a", mount: "/m"}} =
+               VFS.rename(fs, "/m/a", "/m/b")
+
+      assert Agent.get(ctx.store, & &1) == %{"/a" => "A", "/b" => "A"}
+      assert {false, _} = VFS.exists?(fs, "/m/b")
+      assert {:ok, ["a"], _} = VFS.readdir(fs, "/m")
     end
   end
 
@@ -1725,6 +1909,135 @@ defmodule VFS.ContractsTest do
   end
 
   # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: a streamed listing names a mountpoint child once
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # `readdir/2` through a mount table merges the covering backend's
+  # names with the mountpoint names below the directory. A backend that
+  # lists with a `Stream` (paginated, unbounded) gets the same answer as
+  # one that lists with a list: a name that is both a backend entry and
+  # a mountpoint is one entry. The merge stays lazy, so an endless
+  # listing still answers under `Stream.take/2`.
+  describe "readdir: a streamed listing names a mountpoint child once" do
+    property "a stream-listing backend lists the names a list-listing one does, each once" do
+      # Few names, so that a backend entry and a mountpoint often share one.
+      some = fn min, max ->
+        ~w(a b c d e f)
+        |> member_of()
+        |> list_of(min_length: min, max_length: max)
+        |> map(&Enum.uniq/1)
+      end
+
+      check all backend_names <- some.(0, 6),
+                inner_mounts <- some.(1, 4),
+                outer_mounts <- some.(0, 3),
+                deep <- boolean(),
+                max_runs: 200 do
+        mem = VFS.Memory.new(Map.new(backend_names, &{"/d/#{&1}", &1}))
+        listing = Stream.map(backend_names, & &1)
+        streamed = VFS.Test.Scripted.new(mem, readdir: %{"/d" => {:names, listing}})
+
+        # A mountpoint child is a mount at the name, or one further below it.
+        below = if deep, do: "/deep", else: ""
+
+        table = fn backend ->
+          inner =
+            Enum.reduce(inner_mounts, VFS.mount(VFS.new(), "/", backend), fn name, fs ->
+              VFS.mount(fs, "/d/#{name}#{below}", VFS.Memory.new())
+            end)
+
+          # The inner table's own streamed answer is merged again by
+          # the table it is mounted in.
+          Enum.reduce(outer_mounts, VFS.mount(VFS.new(), "/o", inner), fn name, fs ->
+            VFS.mount(fs, "/o/d/#{name}", VFS.Memory.new())
+          end)
+        end
+
+        for {fs, dir} <- [
+              {table.(streamed), "/o/d"},
+              {VFS.mount(table.(streamed), "/n", table.(streamed)), "/n/o/d"}
+            ] do
+          assert {:ok, got, _} = VFS.readdir(fs, dir)
+          refute is_list(got), "the listing of a stream backend was materialized"
+          got = Enum.take(got, 100)
+
+          assert got == Enum.uniq(got), """
+          readdir(#{inspect(dir)}) over a stream-listing backend returned duplicates: #{inspect(got)}
+          backend names: #{inspect(backend_names)}
+          mounts below the directory: #{inspect(inner_mounts)} (inner), #{inspect(outer_mounts)} (outer)
+          """
+
+          assert {:ok, expected, _} = VFS.readdir(table.(mem), "/o/d")
+          assert Enum.sort(got) == expected
+        end
+      end
+    end
+
+    property "an endless listing with mountpoints among its names answers under Stream.take/2" do
+      check all mounted <- uniq_list_of(integer(0..30), min_length: 1, max_length: 5),
+                n <- integer(1..40),
+                max_runs: 50 do
+        fs =
+          Enum.reduce(mounted, VFS.mount(VFS.new(), "/", VFS.Test.LazyDir.new()), fn i, fs ->
+            VFS.mount(fs, "/integers/#{i}", VFS.Memory.new())
+          end)
+
+        task =
+          Task.async(fn ->
+            {:ok, names, _} = VFS.readdir(fs, "/integers")
+            Enum.take(names, n)
+          end)
+
+        result = Task.yield(task, 2_000) || Task.shutdown(task, :brutal_kill)
+
+        assert {:ok, got} = result,
+               "readdir of an endless listing did not answer: #{inspect(result)}"
+
+        assert length(got) == n
+        assert got == Enum.uniq(got), "the first #{n} names repeat one: #{inspect(got)}"
+
+        # The mountpoint names lead; the backend's follow in its order.
+        lead = mounted |> Enum.map(&Integer.to_string/1) |> Enum.sort()
+        rest = Stream.iterate(0, &(&1 + 1)) |> Stream.reject(&(&1 in mounted))
+        assert got == Enum.take(Stream.concat(lead, Stream.map(rest, &Integer.to_string/1)), n)
+      end
+    end
+
+    # Only mountpoint names are filtered. Deduping the whole listing
+    # would have to remember every name of a stream that may not end.
+    test "names the backend's own stream repeats pass through" do
+      listing = Stream.map(["x", "y", "y"], & &1)
+      streamed = VFS.Test.Scripted.new(VFS.Memory.new(), readdir: %{"/d" => {:names, listing}})
+
+      fs = VFS.new() |> VFS.mount("/", streamed) |> VFS.mount("/d/x", VFS.Memory.new())
+
+      assert {:ok, names, _} = VFS.readdir(fs, "/d")
+      assert Enum.to_list(names) == ["x", "y", "y"]
+    end
+
+    test "a default walk over a wrapper of such a table yields the mounted file once" do
+      mem = VFS.Memory.new(%{"/d/x" => "covered", "/d/y" => "y"})
+      listing = Stream.map(["x", "y"], & &1)
+      streamed = VFS.Test.Scripted.new(mem, readdir: %{"/d" => {:names, listing}})
+
+      table =
+        VFS.new()
+        |> VFS.mount("/", streamed)
+        |> VFS.mount("/d/x", VFS.Memory.new(%{"/f" => "mounted"}))
+
+      assert {:ok, names, _} = VFS.readdir(table, "/d")
+      assert Enum.to_list(names) == ["x", "y"]
+
+      paths =
+        VFS.Test.PassThrough.new(table)
+        |> VFS.Default.walk("/", [])
+        |> Enum.map(&elem(&1, 0))
+
+      assert Enum.sort(paths) == ["/d/x/f", "/d/y"]
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
   # CONTRACT: mkdir is :eexist on any existing path; parents: true is
   # a success no-op over existing directories (mkdir -p semantics)
   # ─────────────────────────────────────────────────────────────────────
@@ -1822,6 +2135,80 @@ defmodule VFS.ContractsTest do
       rewritten = VFS.Error.put_path(err, "/repo/x")
       assert rewritten.path == "/repo/x"
       assert Exception.message(rewritten) == "disk on fire"
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: at any nesting depth, the message names no path but :path
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # A mount table mounted inside another has its errors' `:path`
+  # rewritten once per level, and `VFS.Error.put_path/2` regenerates
+  # only a default message. So a message the mount table writes itself
+  # must not embed the path: `:path` "/in/x" under a message that says
+  # "at /x" names a path that is not in the caller's namespace. A
+  # message may name no path at all; the path is in `:path`.
+  #
+  # The bug this pins: `rm(fs, "/in/x", recursive: true)` over a mount
+  # below `/x` of the inner table returned `:exdev` with `:path`
+  # "/in/x" and a message that began ":exdev at /x: ".
+  describe "nested mount tables: any path in an error's message is its :path" do
+    # Every failing op below is written against the innermost table,
+    # which has a file `/f`, a synthetic directory `/x` and a mount at
+    # `/x/y`.
+    defp nested_failures do
+      [
+        {:exdev, ["/x"], &VFS.rm(&1, &2 <> "/x", recursive: true)},
+        {:eisdir, ["/x"], &VFS.rm(&1, &2 <> "/x")},
+        {:eisdir, ["/x"], &VFS.write_file(&1, &2 <> "/x", "v")},
+        {:eexist, ["/x"], &VFS.mkdir(&1, &2 <> "/x")},
+        {:enoent, ["/nope"], &VFS.read_file(&1, &2 <> "/nope")},
+        {:enotdir, ["/f"], &VFS.readdir(&1, &2 <> "/f")},
+        {:exdev, ["/x/y/g"], &VFS.rename(&1, &2 <> "/f", &2 <> "/x/y/g")},
+        # The bound is met at the first file the walk reaches.
+        {:einval, ["/f", "/x/y/k"], fn fs, _prefix -> VFS.contents(fs, max_files: 0) end}
+      ]
+    end
+
+    defp nested_table(mountpoints) do
+      inner =
+        VFS.new()
+        |> VFS.mount("/", VFS.Memory.new(%{"/f" => "v"}))
+        |> VFS.mount("/x/y", VFS.Memory.new(%{"/k" => "v"}))
+
+      Enum.reduce(mountpoints, inner, &VFS.mount(VFS.new(), &1, &2))
+    end
+
+    # The mountpoints are over [a-z/] and the fixed text of every
+    # message has no "/", so a "/" in a message starts a path.
+    defp paths_in(message), do: ~r{/[a-z/]*} |> Regex.scan(message) |> List.flatten()
+
+    property "for any depth and any failing op, the message names no path other than :path" do
+      check all mountpoints <- list_of(member_of(["/in", "/a/b", "/x", "/x/y"]), max_length: 4),
+                {kind, subs, op} <- member_of(nested_failures()) do
+        fs = nested_table(mountpoints)
+        prefix = mountpoints |> Enum.reverse() |> Enum.join()
+
+        assert {:error, %VFS.Error{kind: ^kind, path: path} = err} = op.(fs, prefix)
+        assert path in Enum.map(subs, &(prefix <> &1))
+        assert Enum.uniq(paths_in(Exception.message(err))) -- [path] == []
+      end
+    end
+
+    test "the reported shape: :exdev from rm reads the same through any nesting" do
+      message =
+        ":exdev: a mount sits below this path; rm will not cross a mount boundary. " <>
+          "Remove each mount's contents separately."
+
+      assert {:error, %VFS.Error{kind: :exdev, path: "/x", mount: "/"} = err} =
+               VFS.rm(nested_table([]), "/x", recursive: true)
+
+      assert Exception.message(err) == message
+
+      assert {:error, %VFS.Error{kind: :exdev, path: "/in/x", mount: "/in"} = err} =
+               VFS.rm(nested_table(["/in"]), "/in/x", recursive: true)
+
+      assert Exception.message(err) == message
     end
   end
 
@@ -2304,6 +2691,108 @@ defmodule VFS.ContractsTest do
       assert {false, _} = VFS.Mountable.exists?(mem, "/keep/gone")
       assert {:ok, [], _} = VFS.Mountable.readdir(mem, "/keep")
       assert {:ok, ["keep"], _} = VFS.Mountable.readdir(mem, "/")
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: materialize/2 indexes a VFS.Memory that has no index
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # A failing op returns an error tuple, which carries no struct, so the
+  # index it built on an unindexed struct is lost and the next failing op
+  # builds it again. `materialize/2` is the op a caller reaches for to
+  # warm state, so it is the one call that turns a hand-built or
+  # 0.1.0-saved struct into what `new/1` would have given. See issue #28.
+  describe "VFS.Memory: materialize/2 indexes a struct that has no index" do
+    property "materialize of a hand-built or 0.1.0 struct = new/1 for the same files" do
+      check all seed <- index_seed(),
+                dirs <- list_of(member_of(@index_paths), max_length: 4),
+                max_runs: 100 do
+        built =
+          Enum.reduce(dirs, VFS.Memory.new(seed), fn dir, mem ->
+            case VFS.Mountable.mkdir(mem, dir, parents: true) do
+              {:ok, mem} -> mem
+              {:error, %VFS.Error{}} -> mem
+            end
+          end)
+
+        by_hand = %VFS.Memory{tree: built.tree, dirs: built.dirs, mtimes: built.mtimes}
+        from_0_1_0 = Map.delete(built, :children)
+        refute is_map_key(from_0_1_0, :children)
+
+        for unindexed <- [by_hand, from_0_1_0] do
+          assert {:ok, warmed} = VFS.materialize(unindexed)
+          assert warmed == built
+          assert warmed.children == scan_index(built)
+
+          for path <- ["/" | @index_paths] do
+            assert observe(warmed, path) == observe(built, path)
+            assert read(warmed, path) == read(built, path)
+            assert walked(warmed, path) == walked(built, path)
+          end
+
+          # An error tuple carries no struct, so a failing op can only be
+          # cheap if the struct it was given already has its index.
+          assert {:error, %VFS.Error{kind: :enoent}} = VFS.read_file(warmed, "/missing/file")
+          assert {:error, %VFS.Error{kind: :enoent}} = VFS.rm(warmed, "/missing/file")
+          assert is_map(warmed.children)
+
+          assert {:ok, ^warmed} = VFS.materialize(warmed)
+
+          # The mount table threads the returned impl back into its slot.
+          assert {:ok, table} = VFS.materialize(VFS.mount(VFS.new(), "/m", unindexed))
+          assert table == VFS.mount(VFS.new(), "/m", built)
+
+          # Also a table inside a table, and a root mount with a sibling.
+          nested = &VFS.mount(VFS.new(), "/outer", VFS.mount(VFS.new(), "/m", &1))
+          assert {:ok, table} = VFS.materialize(nested.(unindexed))
+          assert table == nested.(built)
+
+          rooted = &(VFS.new() |> VFS.mount("/", &1) |> VFS.mount("/sibling", &1))
+          assert {:ok, table} = VFS.materialize(rooted.(unindexed))
+          assert table == rooted.(built)
+        end
+      end
+    end
+
+    # Only the index is built: a struct given without `mtimes` keeps none.
+    test "materialize changes nothing but the index" do
+      built = VFS.Memory.new(%{"/a/b" => "x"})
+      assert {:ok, warmed} = VFS.materialize(%VFS.Memory{tree: built.tree})
+      assert warmed == %{built | mtimes: %{}}
+    end
+
+    # `VFS.Memory` documents that an index that is present is trusted.
+    test "materialize returns a struct with a present but wrong index as it is" do
+      built = VFS.Memory.new(%{"/a/b" => "x"})
+      wrong = %{built | children: %{}}
+      assert {:ok, ^wrong} = VFS.materialize(wrong)
+    end
+
+    # Reductions, not wall-clock (see `reductions/1`). Rebuilding the
+    # index of an already indexed struct would cost 8x here.
+    test "materialize of an indexed struct costs the same however many files exist" do
+      small_mem = VFS.Memory.new(file_seed(1_000))
+      large_mem = VFS.Memory.new(file_seed(8_000))
+      warm = fn mem -> reductions(fn -> {:ok, ^mem} = VFS.Mountable.materialize(mem, []) end) end
+
+      assert warm.(large_mem) < warm.(small_mem) * 2
+    end
+
+    # The cost this contract removes: without an index every failing op
+    # rebuilds it, with one a failing op is a map lookup.
+    test "after materialize a failing op on a hand-built struct does not pay for the files" do
+      built = VFS.Memory.new(file_seed(2_000))
+      by_hand = %VFS.Memory{tree: built.tree, mtimes: built.mtimes}
+      {:ok, warmed} = VFS.materialize(by_hand)
+
+      miss = fn mem ->
+        reductions(fn ->
+          {:error, %VFS.Error{kind: :enoent}} = VFS.Mountable.stat(mem, "/nope/missing")
+        end)
+      end
+
+      assert miss.(warmed) < miss.(built) * 2
     end
   end
 
@@ -3255,10 +3744,12 @@ defmodule VFS.ContractsTest do
         # every mount's root before it enumerates the first.)
         assert Enum.sort(expected_calls) == Enum.sort(calls)
 
-        for lenient <- [[{:strict, false} | opts], opts ++ [strict: nil]] do
-          assert expected == fs |> VFS.walk(root, lenient) |> Enum.to_list()
-          assert calls == drain_calls()
-        end
+        assert expected == fs |> VFS.walk(root, [{:strict, false} | opts]) |> Enum.to_list()
+        assert calls == drain_calls()
+
+        # `strict: nil` is lenient for the protocol; the helper rejects it.
+        assert expected == fs |> VFS.Mountable.walk(root, opts ++ [strict: nil]) |> Enum.to_list()
+        assert calls == drain_calls()
 
         # Strict adds error elements and nothing else: the entries, their
         # order and the calls, in order, are still the same.
@@ -3372,6 +3863,219 @@ defmodule VFS.ContractsTest do
 
       assert_received {^ref, [:vfs, :walk, :stop], %{entries: 2, duration: _}, stop}
       refute is_map_key(start, :error) or is_map_key(stop, :error)
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # CONTRACT: walk/3 checks its options when it is called (issue #24)
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # `VFS.walk/3` documents three options. Options come from tool calls
+  # and config, and a walk that ignores what it does not recognise turns
+  # `stric: true` into a lenient walk: the caller asked for errors and
+  # silently gets none. A walk has no error tuple to return, so a bad
+  # option is an `ArgumentError`, raised by the call, not by the
+  # enumeration some time later.
+  describe "walk/3 checks its options when it is called" do
+    property "any term as options: ArgumentError from the call, or a walk that enumerates" do
+      plain = VFS.Memory.new(%{"/a" => "1", "/d/b" => "2", "/d/e/c" => "3"})
+      table = VFS.mount(VFS.new(), "/m", plain)
+
+      check all opts <- one_of([term(), malformed_walk_opts(), well_formed_walk_opts()]),
+                fs <- member_of([plain, table, VFS.new()]),
+                root <- member_of(["/", "/d", "/m", "/nope"]),
+                max_runs: 500 do
+        if valid_walk_opts?(opts) do
+          assert is_list(fs |> VFS.walk(root, opts) |> Enum.to_list())
+        else
+          error = assert_raise ArgumentError, fn -> VFS.walk(fs, root, opts) end
+          assert error.message =~ "VFS.walk/3"
+        end
+      end
+    end
+
+    property "a well-formed option list never raises, and is the walk the options ask for" do
+      fs = VFS.Test.DeniedDir.new(VFS.Memory.new(%{"/a" => "1", "/d/b" => "2"}), ["/d"])
+
+      check all opts <- well_formed_walk_opts() do
+        walked = fs |> VFS.walk("/", opts) |> Enum.to_list()
+        assert walked == fs |> VFS.Mountable.walk("/", opts) |> Enum.to_list()
+
+        assert Enum.any?(walked, &match?({:error, %VFS.Error{}}, &1)) ==
+                 (Keyword.get(opts, :strict, false) and
+                    Keyword.get(opts, :max_depth, :infinity) not in [0, 1])
+      end
+    end
+
+    property "an option it does not take is named, never ignored: a typo'd :strict is not a lenient walk" do
+      fs = VFS.Test.DeniedDir.new(VFS.Memory.new(%{"/a" => "1", "/d/b" => "2"}), ["/d"])
+
+      check all key <-
+                  one_of([
+                    member_of([:stric, :strict?, :Strict, :max_dept, :include_dir, :recursive]),
+                    atom(:alphanumeric)
+                  ]),
+                key not in [:max_depth, :include_dirs, :strict],
+                good <- well_formed_walk_opts(),
+                opts <- member_of([[{key, true} | good], good ++ [{key, true}]]) do
+        error = assert_raise ArgumentError, fn -> VFS.walk(fs, "/", opts) end
+        assert error.message =~ "VFS.walk/3"
+        assert error.message =~ inspect(key)
+      end
+    end
+
+    property "a known option with a value of the wrong type names the option and does not print the value" do
+      fs = VFS.Memory.new(%{"/a" => "1"})
+
+      bad_value = fn
+        :max_depth ->
+          one_of([
+            integer(-100..-1),
+            float(),
+            binary(min_length: 1),
+            boolean(),
+            constant(nil),
+            constant(:inifinity),
+            constant([1])
+          ])
+
+        _boolean_option ->
+          one_of([
+            integer(),
+            binary(min_length: 1),
+            constant(nil),
+            member_of([:yes, :no, :infinity]),
+            constant([]),
+            constant(%{})
+          ])
+      end
+
+      check all key <- member_of([:max_depth, :include_dirs, :strict]),
+                value <- bad_value.(key),
+                good <- well_formed_walk_opts(),
+                # After a valid pair for the same key too: the first one
+                # counts, and the bad one must not hide behind it.
+                opts <- member_of([[{key, value} | good], good ++ [{key, value}]]) do
+        error = assert_raise ArgumentError, fn -> VFS.walk(fs, "/", opts) end
+        assert error.message =~ "VFS.walk/3"
+        assert error.message =~ inspect(key)
+
+        if is_binary(value) and byte_size(value) > 3 do
+          refute error.message =~ value
+        end
+      end
+    end
+
+    # The message gives the shape of what was passed. Options come from
+    # tool calls and config, and a value may be a credential in any
+    # shape: nothing of it is printed, whatever its type. (An unknown
+    # *key* is printed, capped, so that a typo is named.)
+    property "no part of a bad value or of options that are not a keyword list is printed" do
+      fs = VFS.Memory.new(%{"/a" => "1"})
+
+      secrets = [
+        :tok_SECRET_8841,
+        "tok_SECRET_8841",
+        ~c"tok_SECRET_8841",
+        %{tok_SECRET_8841: 1},
+        %{"tok_SECRET_8841" => "tok_SECRET_8841"},
+        %{1 => :tok_SECRET_8841},
+        [tok_SECRET_8841: 1],
+        [:tok_SECRET_8841],
+        {:tok_SECRET_8841, "tok_SECRET_8841"},
+        8_841_884_188_418_841,
+        -8_841_884_188_418_841,
+        8841.8841
+      ]
+
+      not_keyword = [
+        [{"strict", :tok_SECRET_8841}],
+        [{:strict, true} | :tok_SECRET_8841],
+        [{:strict, true}, "tok_SECRET_8841"],
+        [{:strict, true, :tok_SECRET_8841}]
+      ]
+
+      check all key <- member_of([:max_depth, :include_dirs, :strict]),
+                secret <- member_of(secrets),
+                # A large non-negative integer is a valid depth.
+                not (key == :max_depth and is_integer(secret) and secret >= 0),
+                good <- well_formed_walk_opts(),
+                opts <-
+                  member_of(
+                    [[{key, secret} | good], good ++ [{key, secret}]] ++
+                      not_keyword ++ (secrets -- [[tok_SECRET_8841: 1]])
+                  ) do
+        error = assert_raise ArgumentError, fn -> VFS.walk(fs, "/", opts) end
+        assert error.message =~ "VFS.walk/3"
+        refute error.message =~ "SECRET"
+        refute error.message =~ "8841"
+      end
+    end
+
+    test "the three reports of issue #24" do
+      fs = VFS.Test.DeniedDir.new(VFS.Memory.new(%{"/a" => "1", "/d/b" => "2"}), ["/d"])
+
+      for {opts, said} <- [
+            {[stric: true], ":stric"},
+            {[{"strict", true}], "keyword list"},
+            {%{strict: true}, "keyword list"},
+            {[max_depth: 1.0], ":max_depth"},
+            {[strict: 1], ":strict"},
+            {[strict: nil], ":strict"},
+            {[include_dirs: "true"], ":include_dirs"},
+            {[{:strict, true} | :tail], "keyword list"},
+            {nil, "keyword list"}
+          ] do
+        error = assert_raise ArgumentError, fn -> VFS.walk(fs, "/", opts) end
+        assert error.message =~ "VFS.walk/3"
+        assert error.message =~ said
+      end
+
+      assert %ArgumentError{message: message} =
+               catch_error(VFS.walk(fs, "/", strict: "a secret token"))
+
+      assert message ==
+               "VFS.walk/3 option :strict expects a boolean, got: a binary of byte_size 14"
+    end
+
+    test "a key given twice: every pair is checked, and the first one counts" do
+      fs = VFS.Test.DeniedDir.new(VFS.Memory.new(%{"/a" => "1", "/d/b" => "2"}), ["/d"])
+
+      assert [{"/a", _}, {:error, %VFS.Error{kind: :eacces}}] =
+               fs |> VFS.walk("/", strict: true, strict: false) |> Enum.to_list()
+
+      assert [{"/a", _}] = fs |> VFS.walk("/", strict: false, strict: true) |> Enum.to_list()
+    end
+
+    test "nothing is walked and no telemetry is emitted for a call that raises" do
+      fs = VFS.Test.Scripted.new(VFS.Memory.new(%{"/a" => "1"}), spy: self())
+      ref = make_ref()
+      me = self()
+
+      :telemetry.attach_many(
+        {__MODULE__, ref},
+        [[:vfs, :walk, :start], [:vfs, :walk, :stop], [:vfs, :walk, :exception]],
+        fn event, _measurements, _metadata, _ -> send(me, {ref, event}) end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach({__MODULE__, ref}) end)
+
+      for opts <- [[stric: true], %{strict: true}, [max_depth: 1.0]] do
+        assert_raise ArgumentError, fn -> VFS.walk(fs, "/", opts) end
+      end
+
+      refute_received {^ref, _event}
+      refute_received {:called, _op, _path}
+    end
+
+    test "contents/2 and diff/3 still answer :einval for their own bad options" do
+      fs = VFS.Memory.new(%{"/a" => "1"})
+
+      for opts <- [[stric: true], %{strict: true}, [strict: 1], [max_depth: 1]] do
+        assert {:error, %VFS.Error{kind: :einval, path: nil}} = VFS.contents(fs, opts)
+        assert {:error, %VFS.Error{kind: :einval, path: nil}} = VFS.diff(fs, fs, opts)
+      end
     end
   end
 
@@ -3599,7 +4303,7 @@ defmodule VFS.ContractsTest do
     test "walk/3 is lenient unless asked: no error elements by default", %{later: later} do
       denied = VFS.Test.DeniedDir.new(later, ["/secret"])
 
-      for opts <- [[], [strict: false], [strict: nil]] do
+      for opts <- [[], [strict: false]] do
         assert [{"/pub", %VFS.Stat{}}] = denied |> VFS.walk("/", opts) |> Enum.to_list()
       end
     end
@@ -3815,6 +4519,61 @@ defmodule VFS.ContractsTest do
         map(member_of([:max_byte, :maxbytes, :limit, :max_depth]), &[{&1, 1} | good])
       end)
     ])
+  end
+
+  defp well_formed_walk_opts do
+    list_of(
+      one_of([
+        tuple({constant(:max_depth), one_of([integer(0..3), constant(:infinity)])}),
+        tuple({member_of([:include_dirs, :strict]), boolean()})
+      ]),
+      max_length: 4
+    )
+  end
+
+  # Shapes an option list takes when it comes from a tool call or a
+  # decoded config: a map, string keys, a bare flag, a typo'd key, a
+  # value of the wrong type, an improper list.
+  defp malformed_walk_opts do
+    one_of([
+      member_of([
+        %{strict: true},
+        %{},
+        nil,
+        :strict,
+        "strict",
+        1,
+        {:strict, true},
+        [:strict],
+        [{"strict", true}],
+        [{:strict, true} | :tail],
+        [{:strict, true, true}],
+        [stric: true],
+        [strict: 1],
+        [strict: nil],
+        [strict: "true"],
+        [include_dirs: :yes],
+        [max_depth: 1.0],
+        [max_depth: -1],
+        [max_depth: nil],
+        [max_depth: "1"],
+        [strict: true, max_depth: 1.0],
+        [max_depth: 1, max_depth: 1.0]
+      ]),
+      map_of(member_of([:strict, :max_depth, :include_dirs]), boolean(), max_length: 2),
+      list_of(tuple({atom(:alphanumeric), term()}), max_length: 3)
+    ])
+  end
+
+  # The documented options of `VFS.walk/3`, restated here and not read
+  # from the code under test.
+  defp valid_walk_opts?(opts) do
+    is_list(opts) and not List.improper?(opts) and
+      Enum.all?(opts, fn
+        {:max_depth, depth} -> depth == :infinity or (is_integer(depth) and depth >= 0)
+        {key, value} when key in [:include_dirs, :strict] -> is_boolean(value)
+        _ -> false
+      end)
   end
 
   defp well_formed_bound_opts do
@@ -4822,6 +5581,13 @@ defmodule VFS.ContractsTest do
       end
 
     {exists?, stat, names}
+  end
+
+  defp read(mem, path) do
+    case VFS.read_file(mem, path) do
+      {:ok, content, _} -> {:ok, content}
+      {:error, %VFS.Error{kind: kind}} -> {:error, kind}
+    end
   end
 
   defp hostile_key do
