@@ -98,7 +98,7 @@ If you ever materialize a binary to then re-stream it, you're doing it backwards
 
 ## Keep the protocol minimal — the bar for new ops is high
 
-The protocol surface is **11 callbacks**: `exists?`, `stat`, `readdir`, `stream_read`, `walk`, `write_file`, `append_file`, `mkdir`, `rm`, `materialize`, `capabilities`. Ten shipped in 0.1.0; `append_file/3` was added in 0.1.1 (issue #4). It met the bar below: composed from `stream_read` + `write_file` it costs the size of the file on every append, and backends differ (`VFS.Memory` extends a binary in place; an object store or a database appends its own way). `VFS.Skeleton` supplies defaults for three of them — `walk/3`, `materialize/2`, `append_file/3` — so a `defimpl` that uses it writes eight; one that does not must define all eleven (`VFS.Default.walk/3` and `VFS.Default.append_file/3` are the one-line delegations).
+The protocol surface is **11 callbacks**: `exists?`, `stat`, `readdir`, `stream_read`, `walk`, `write_file`, `append_file`, `mkdir`, `rm`, `materialize`, `capabilities`. Ten shipped in 0.1.0; `append_file/3` was added in 0.2.0 (issue #4). It met the bar below: composed from `stream_read` + `write_file` it costs the size of the file on every append, and backends differ (`VFS.Memory` extends a binary in place; an object store or a database appends its own way). `VFS.Skeleton` supplies defaults for three of them — `walk/3`, `materialize/2`, `append_file/3` — so a `defimpl` that uses it writes eight; one that does not must define all eleven (`VFS.Default.walk/3` and `VFS.Default.append_file/3` are the one-line delegations).
 
 A new protocol op is justified only when:
 
@@ -109,7 +109,7 @@ Things that are explicitly **not** protocol ops:
 
 - `read_file` — derived in `VFS.read_file/2` from `stream_read/3`. Backends that have an eager fast path can return a single-chunk stream from `stream_read`.
 - `grep`, `glob`, `find`, `cp` — out of the core. Either consumer code or a future companion package. The library is a filesystem abstraction; search and composition are layers above.
-- `rename` — a `VFS` helper (`VFS.rename/3`, since 0.1.1), not a protocol op: a write then a remove, within one mount, `:exdev` across mounts. There is no `:rename` capability; a native rename would need a new callback, and that bar has not been met.
+- `rename` — a `VFS` helper (`VFS.rename/3`, since 0.2.0), not a protocol op: a write then a remove, within one mount, `:exdev` across mounts. There is no `:rename` capability; a native rename would need a new callback, and that bar has not been met.
 - `lstat`, `readlink`, `symlink`, `link` — no v1 backend uses these. Add when there's a real consumer.
 - `chmod` — no real consumer yet. Memory tracks modes internally if needed; lift to a separate `VFS.Permissioned` protocol if a future backend cares.
 - An `append: true` option on `write_file/4`, or an `:append` capability — rejected (PR #9). A backend ignores options it does not know, so an append sent as an option to a backend that did not implement it replaces the file. That is why `append_file/3` is a callback and takes no options.
